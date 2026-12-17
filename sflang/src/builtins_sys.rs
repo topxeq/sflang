@@ -83,11 +83,11 @@ static DOC_OS_NAME: BuiltinDoc = BuiltinDoc {
 static DOC_GET_VERSION: BuiltinDoc = BuiltinDoc {
     category: "system",
     signature: "getVersion() -> string",
-    summary: "返回 Sflang 解释器版本号（如 \"0.1.6\"）。",
+    summary: "返回 Sflang 解释器版本号（Cargo 包版本，随发布升号）。",
     params: &[],
     returns: "string Cargo 包版本号",
     examples: &[
-        "getVersion()  → \"0.1.6\"",
+        "getVersion()  → \"0.2.7\"（随版本变化）",
         "pln(\"Sflang v\" + getVersion())",
     ],
     errors: &[],
