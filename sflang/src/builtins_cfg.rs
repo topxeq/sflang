@@ -173,8 +173,24 @@ fn save_config(cfg: &crate::ord_map::OrdMap) -> Result<(), Value> {
     // 用 JSON 编码器输出合法 JSON（避免调试格式的 "map{...}"）
     let mut json = String::new();
     crate::builtins_json::encode_value(&Value::Object(map), &mut json);
-    std::fs::write(&path, json).map_err(|e| error_value(format!(
+    write_config_atomic(&path, &json)
+}
+
+/// write_config_atomic 将 JSON 内容原子落盘（xxmodels 经验：手工编辑/写一半崩溃
+/// 都会让配置文件暴毙）：
+/// ① 覆盖前把旧文件留成 config.json.bak 供救场；
+/// ② 先写 config.json.tmp 再 rename，避免写一半损坏。
+fn write_config_atomic(path: &std::path::Path, json: &str) -> Result<(), Value> {
+    if path.exists() {
+        let bak = path.with_extension("json.bak");
+        let _ = std::fs::copy(path, &bak);
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| error_value(format!(
         "setCfgStr() 写入配置文件失败: {} (可能原因：目录无写权限或磁盘已满)", e,
+    )))?;
+    std::fs::rename(&tmp, path).map_err(|e| error_value(format!(
+        "setCfgStr() 配置文件落盘失败: {} (可能原因：文件被其他程序占用)", e,
     )))?;
     Ok(())
 }
@@ -226,4 +242,46 @@ fn bi_get_cfg_all(_vm: &mut VM, _args: &[Value]) -> Result<Value, Value> {
         }
     }
     Ok(Value::Object(map))
+}
+
+// ---- 单元测试：原子落盘与 .bak 备份 ----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 原子写：新内容落盘、旧内容进 .bak、连续写入时 .bak 始终是上一版
+    #[test]
+    fn test_write_config_atomic_bak_and_content() {
+        let dir = std::env::temp_dir().join(format!("sf_cfg_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        std::fs::write(&p, "{\"k\":\"v1\"}").unwrap();
+
+        write_config_atomic(&p, "{\"k\":\"v2\"}").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"k\":\"v2\"}");
+        let bak = p.with_extension("json.bak");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "{\"k\":\"v1\"}");
+
+        // 第二次写：bak 被覆盖为上一次的 v2（始终保留上一版）
+        write_config_atomic(&p, "{\"k\":\"v3\"}").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"k\":\"v3\"}");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "{\"k\":\"v2\"}");
+
+        // tmp 中间文件不应残留
+        assert!(!p.with_extension("json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 首次写入（目标不存在）不应产生 .bak
+    #[test]
+    fn test_write_config_atomic_first_write_no_bak() {
+        let dir = std::env::temp_dir().join(format!("sf_cfg_test_first_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        write_config_atomic(&p, "{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"a\":1}");
+        assert!(!p.with_extension("json.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
