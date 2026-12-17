@@ -302,17 +302,27 @@ var aiProcG = undefined
 var aiStopG = false
 // 流式全局状态机（aiChatStreamOnce / aiSseLine 使用）
 var aiFullG = ""
+var aiReasonG = ""  // reasoning_content 累积（DeepSeek R1/Qwen3 thinking 等思考模型）
 var aiTcAccG = []
 var aiDoneG = false
 var aiErrBodyG = ""
 var aiFinishG = ""
 var aiLastEmitLenG = 0
+var aiLastReasonEmitG = 0  // reasoning 增量回调的节流水位
 var aiSseBufG = ""
+var aiRawG = ""  // 原始 SSE 留痕（保留尾部 64KB；流异常时写入 temp/.ai_last_sse.txt 供诊断）
+var aiMaxRoundsG = 25  // 工具循环轮数上限；耗尽后强制一次无工具的最终回答请求
 var aiOnDeltaG = undefined
 // 危险操作确认门卫状态（同一时刻只有一轮对话在跑，单槽位即可）
 var aiConfirmSeqG = 0   // 确认请求序号（用于匹配应答与请求）
 var aiConfirmIdG = ""   // 当前待应答的确认请求 ID
-var aiConfirmAnsG = ""  // 应答内容：""=未应答，"yes"/"no"=用户选择
+var aiConfirmAnsG = ""  // 应答内容：""=未应答，"yes"/"no"=用户选择，"all"=本会话全部允许
+var aiSessionApproveG = false  // 本会话"全部允许"：当前对话内后续危险请求自动放行（新对话重置）
+// AI 上下文（前端 aiPushCtx 经 AICTX 推送，供 get_editor_code/get_output 工具读取）
+var aiCtxCodeG = ""     // 编辑器完整代码
+var aiCtxSelG = ""      // 当前选中文本
+var aiCtxOutputG = ""   // 输出面板内容
+var aiCtxFileG = ""     // 当前文件名
 
 /// loadAiConfigs 从持久化配置载入 LLM 供应商列表与激活项。
 func loadAiConfigs() {
@@ -377,6 +387,7 @@ func aiDangerAllowed() {
 /// 返回 true=允许执行；false=用户拒绝、超时（120 秒）或对话已停止。
 func aiConfirmGate(emitT, title, detail) {
     if aiDangerAllowed() { return true }
+    if aiSessionApproveG { return true }
     if aiStopG { return false }
     // 生成请求 ID → 清空应答槽 → 通知前端弹确认框
     aiConfirmSeqG += 1
@@ -390,7 +401,8 @@ func aiConfirmGate(emitT, title, detail) {
         sleepMs(150)
         waited += 150
     }
-    return aiConfirmAnsG == "yes"
+    // "all" = 允许本条并开启本会话后续自动放行；"yes" 仅放行本条
+    return aiConfirmAnsG == "yes" || aiConfirmAnsG == "all"
 }
 
 /// aiDeleteDirRecursive 递归删除目录（removeDir 只能删空目录，这里先清空内容再删本身）。
@@ -455,9 +467,11 @@ func aiSystemPrompt() {
     p = p + "2. 不确定内置函数签名/参数顺序时，必须先调 get_builtin_doc 查文档，禁止凭记忆猜。\n"
     p = p + "3. 不确定某能力是否有内置函数时，先用 search_builtins 按关键词搜索。\n"
     p = p + "4. 写完代码可用 run_sflang_code 实际运行验证（子进程执行，15 秒自动终止），根据输出修正后再给最终答案。\n"
-    p = p + "5. 最终回答给出完整可运行的代码与简要说明.\n"
-    p = p + "6. 文件操作：read_file/list_dir/write_file 直接访问本地文件系统；相对路径基于编辑器工作目录（get_cwd 查看）。read_file 仅支持 UTF-8 文本，二进制文件请用 run_sflang_code 写代码处理。\n"
-    p = p + "7. 危险操作 delete_path/move_path/run_cmd 默认会弹确认框等用户批准（被拒绝时不要重试同一操作，改问用户）；若用户开启了\"危险操作免确认\"则直接生效。这类操作要在回答里明确说明你做了什么。"
+    p = p + "5. 重要——Sflang 双引号字符串中 $name 与 ${表达式} 会被插值替换：编写含 PowerShell/shell 变量（如 $m、$env:X）的命令时，必须用反引号 Raw String（`命令`）包裹，否则变量会被吃掉导致命令错误。\n"
+    p = p + "6. 最终回答给出完整可运行的代码与简要说明.\n"
+    p = p + "7. 文件操作：read_file/list_dir/write_file 直接访问本地文件系统；相对路径基于编辑器工作目录（get_cwd 查看）。read_file 仅支持 UTF-8 文本，二进制文件请用 run_sflang_code 写代码处理。\n"
+    p = p + "8. Windows 新版本已移除 wmic，查询系统信息用 PowerShell 的 Get-CimInstance（经 run_sflang_code 的 systemCmd 执行）。\n"
+    p = p + "9. 危险操作 delete_path/move_path/run_cmd 默认会弹确认框等用户批准（被拒绝时不要重试同一操作，改问用户）；若用户开启了\"危险操作免确认\"则直接生效。这类操作要在回答里明确说明你做了什么。"
     return p
 }
 
@@ -480,8 +494,9 @@ func aiToolDefs() {
 }
 
 /// aiChatOnce 调用一次 LLM（OpenAI 兼容 /chat/completions，非流式）。
+/// withTools=false 时不挂载工具定义（工具轮数耗尽后的最终回答请求用）。
 /// 返回 {ok:true, content, tool_calls} 或 {ok:false, err}。
-func aiChatOnce(cfg, messages) {
+func aiChatOnce(cfg, messages, withTools) {
     var url = cfg["baseURL"]
     if !strEndsWith(url, "/") { url = url + "/" }
     url = url + "chat/completions"
@@ -489,8 +504,10 @@ func aiChatOnce(cfg, messages) {
     bodyMap["model"] = cfg["model"]
     bodyMap["messages"] = messages
     bodyMap["temperature"] = 0.3
-    var toolsVal = jsonDecode(aiToolDefs())
-    if !isErr(toolsVal) { bodyMap["tools"] = toolsVal }
+    if withTools {
+        var toolsVal = jsonDecode(aiToolDefs())
+        if !isErr(toolsVal) { bodyMap["tools"] = toolsVal }
+    }
     var key = aiDecryptField(cfg["apiKey"])
     var resp = postWeb(url, jsonEncode(bodyMap), "application/json", "Authorization: Bearer " + key, "--timeout=120")
     if isErr(resp) {
@@ -510,12 +527,55 @@ func aiChatOnce(cfg, messages) {
         return {ok: false, err: "响应无 choices: " + strSub(resp, 0, 200)}
     }
     var msg = choices[0]["message"]
-    return {ok: true, content: msg["content"], tool_calls: msg["tool_calls"]}
+    // reasoning_content 一并带回（DeepSeek R1/Qwen3 thinking；供工具轮回传）
+    return {ok: true, content: msg["content"], tool_calls: msg["tool_calls"], reasoning: msg["reasoning_content"]}
 }
 
 /// aiExecTool 执行一次工具调用，返回文本结果。
 /// emitT 为进度回调（危险操作确认门卫用它显示"等待确认"提示）。
+/// aiChatHistPath AI 聊天历史文件路径：~/.sf/ai_chat_history.json
+/// （与 config.json 同目录；home 解析与 builtins_cfg 一致：HOME 优先、USERPROFILE 兜底）
+func aiChatHistPath() {
+    var homeT = getHomeDir()
+    if homeT == undefined || homeT == "" {
+        return "temp/.ai_chat_history.json"
+    }
+    var sepT = "/"
+    if osName() == "windows" { sepT = "\\" }
+    var p = toStr(homeT)
+    if !strEndsWith(p, sepT) && !strEndsWith(p, "/") && !strEndsWith(p, "\\") {
+        p = p + sepT
+    }
+    return p + ".sf" + sepT + "ai_chat_history.json"
+}
+
+/// aiLog AI 工具链路追踪日志：始终写入 temp/.ai_chat_trace.log（不依赖 --debug），
+/// 超 256KB 时只保留后半，防止无限膨胀。排障与"模型为什么空转"类问题的第一证据。
+func aiLog(line) {
+    ensureTempDir()
+    var f = "temp/.ai_chat_trace.log"
+    var s = ""
+    try {
+        var sT = readFile(f)
+        if !isErr(sT) { s = sT }
+    } catch (e2) {
+        s = ""
+    }
+    if len(s) > 262144 {
+        writeFile(f, strSub(s, len(s) - 131072))
+    }
+    appendFile(f, getNowStr() + " " + line + "\n")
+}
+
+/// aiExecTool 工具执行入口：转发给实现并在统一位置记录调用与结果（排障用）。
 func aiExecTool(name, argsJson, emitT) {
+    var rT = aiExecToolImpl(name, argsJson, emitT)
+    aiLog("工具 " + name + "(" + strSub(toStr(argsJson), 0, 120) + ") → " + strSub(toStr(rT), 0, 240))
+    return rT
+}
+
+/// aiExecToolImpl 工具执行实现（原 aiExecTool 主体）。
+func aiExecToolImpl(name, argsJson, emitT) {
     var args = undefined
     try {
         args = jsonDecode(argsJson)
@@ -737,19 +797,82 @@ func aiExecTool(name, argsJson, emitT) {
 /// aiChatCore 对话主循环（含工具轮次）。
 /// emitT 为进度回调 func(type, text)；返回 {ok:true, content} 或 {ok:false, err}。
 func aiChatCore(cfg, messages, emitT) {
-    for var round = 1; round <= 8; round = round + 1 {
+    // 深度思考类模型（DeepSeek v3.2 / Qwen3 thinking）要求 assistant 消息的
+    // reasoning_content "全有全无"：任一轮带 reasoning 则所有 assistant 轮都必须带
+    // （缺失的回填空串），否则 400。借鉴 xxmodels 中转的多上游踩坑经验。
+    var anyReasonT = false
+    var hasTcT = false
+    for var i = 0; i < len(messages); i = i + 1 {
+        if messages[i]["role"] == "assistant" {
+            var rcT = messages[i]["reasoning_content"]
+            if rcT != undefined && rcT != "" { anyReasonT = true }
+            if messages[i]["tool_calls"] != undefined { hasTcT = true }
+        }
+    }
+    if anyReasonT || hasTcT {
+        for var i = 0; i < len(messages); i = i + 1 {
+            if messages[i]["role"] == "assistant" && messages[i]["reasoning_content"] == undefined {
+                messages[i]["reasoning_content"] = ""
+            }
+        }
+    }
+    // 供应商候选链（failover，借鉴 xxmodels 调度经验）：
+    // 传入的激活配置优先，其余已配置供应商按存储顺序跟随；每个候选一轮
+    // （流式→整段两次尝试），全部候选失败后整体再补一轮（cap 10 次尝试）。
+    // 仅请求层失败才切换（连接失败/5xx/429/流异常）；工具执行错误不触发。
+    // 候选按存储条目展开（同名双 key 是合法用法，不按名称去重——xxmodels 教训 -1）。
+    // 自测模式（--ai-selftest）不引入用户真实配置，避免测试流量打到真实供应商。
+    var candsT = [cfg]
+    if cfg["name"] == "selftest" {
+        if selfTestUrl2G != "" {
+            push(candsT, {name: "selftest2", baseURL: selfTestUrl2G, apiKey: "test-key", model: "mock-model"})
+        }
+    } else {
+        loadAiConfigs()
+        for var i = 0; i < len(aiConfigsG); i = i + 1 {
+            var cT = aiConfigsG[i]
+            // 去重须比到 apiKey：同名同址同模型但不同 key 的双 key 条目是合法候选
+            // （xxmodels 教训 -1 的变体——按名称/部分字段去重会让备用 key 永不生效）
+            if cT["name"] == cfg["name"] && cT["baseURL"] == cfg["baseURL"] && cT["model"] == cfg["model"] && cT["apiKey"] == cfg["apiKey"] {
+                continue
+            }
+            push(candsT, cT)
+        }
+    }
+    var maxAttemptT = len(candsT) * 2
+    if maxAttemptT > 10 { maxAttemptT = 10 }
+    var attemptT = 0
+    var lastErrT = "所有已配置供应商均请求失败"
+
+    for var round = 1; round <= 25; round = round + 1 {
         // 工具执行阶段（含危险操作确认等待）用户按了停止：不再发起新请求
         if aiStopG {
             return {ok: true, content: "（已按要求停止）", stopped: true}
         }
         emitT("progress", "第 " + toStr(round) + " 轮：请求 LLM…")
-        var r = aiChatStreamOnce(cfg, messages, emitT)
-        if r["fallback"] != undefined && r["fallback"] == true {
-            emitT("progress", "curl 不可用，回退整段模式")
-            r = aiChatOnce(cfg, messages)
+        var r = undefined
+        for var aT = 0; aT < maxAttemptT; aT = aT + 1 {
+            if aiStopG { lastErrT = "已手动停止"; break }
+            var candT = candsT[aT % len(candsT)]
+            emitT("progress", "供应商「" + candT["name"] + "」尝试 " + toStr(aT + 1) + "/" + toStr(maxAttemptT))
+            r = aiChatStreamOnce(candT, messages, emitT, true)
+            if r["fallback"] != undefined && r["fallback"] == true {
+                emitT("progress", "流式请求失败，回退整段模式")
+                r = aiChatOnce(candT, messages, true)
+            }
+            if r["ok"] == true {
+                // 成功的候选作为后续工具轮的供应商
+                cfg = candT
+                break
+            }
+            lastErrT = r["err"]
+            attemptT += 1
+            if attemptT >= maxAttemptT { break }
+            emitT("progress", "供应商「" + candT["name"] + "」失败：" + lastErrT + "，切换下一个…")
+            sleepMs(500)
         }
-        if !r["ok"] {
-            return {ok: false, err: r["err"]}
+        if r == undefined || r["ok"] != true {
+            return {ok: false, err: lastErrT}
         }
         // 流式期间被停止：已收到的部分内容直接返回，未执行的 tool_calls 一并放弃
         if r["stopped"] == true {
@@ -757,7 +880,11 @@ func aiChatCore(cfg, messages, emitT) {
         }
         var tcs = r["tool_calls"]
         if tcs != undefined && len(tcs) > 0 {
-            push(messages, {role: "assistant", content: r["content"], tool_calls: tcs})
+            // assistant 轮回传 reasoning_content（DeepSeek v3.2/Qwen3 thinking 的
+            // 全有全无要求；空值也带字段，避免多轮历史中字段缺失触发 400）
+            var asstT = {role: "assistant", content: r["content"], tool_calls: tcs, reasoning_content: r["reasoning"]}
+            if asstT["reasoning_content"] == undefined { asstT["reasoning_content"] = "" }
+            push(messages, asstT)
             for var k = 0; k < len(tcs); k = k + 1 {
                 var fn = tcs[k]["function"]
                 emitT("tool", fn["name"])
@@ -767,13 +894,31 @@ func aiChatCore(cfg, messages, emitT) {
             }
             continue
         }
-        return {ok: true, content: r["content"]}
+        // 无工具调用：正文即最终回答，随附本轮思考过程
+        return {ok: true, content: r["content"], reasoning: r["reasoning"]}
     }
-    return {ok: false, err: "已达到最大工具轮数（8），已停止"}
+    // 工具轮数耗尽：追加引导消息并做一次**无工具**的最终请求，强制模型基于
+    // 已获取的信息给出文字结论（直接中止是最差的用户体验）
+    emitT("progress", "已达最大工具轮数（" + toStr(aiMaxRoundsG) + "），请求最终回答…")
+    var finalMsgsT = []
+    for var i = 0; i < len(messages); i = i + 1 {
+        push(finalMsgsT, messages[i])
+    }
+    push(finalMsgsT, {role: "user", content: "（工具调用轮数已达上限。请基于以上已获取的信息直接给出最终回答，不要再调用任何工具。）"})
+    var r = aiChatStreamOnce(cfg, finalMsgsT, emitT, false)
+    if r["fallback"] != undefined && r["fallback"] == true {
+        r = aiChatOnce(cfg, finalMsgsT, false)
+    }
+    if r["ok"] == true && r["content"] != undefined && r["content"] != "" {
+        return {ok: true, content: r["content"], reasoning: r["reasoning"]}
+    }
+    return {ok: false, err: "已达到最大工具轮数（" + toStr(aiMaxRoundsG) + "），且最终回答请求失败：" + lastErrT}
 }
 
 /// aiChatTask AICHAT 的后台任务体：注入系统提示 → 跑主循环 → guiEval 回传前端。
 func aiChatTask(data) {
+    // 新对话开始：重置本会话"全部允许"（上一对话的授权不延续）
+    aiSessionApproveG = false
     var payload = undefined
     try {
         payload = jsonDecode(data)
@@ -818,7 +963,10 @@ func aiChatTask(data) {
     if r["ok"] {
         var doneMsgT = ""
         if r["stopped"] == true { doneMsgT = "aiChatStoppedNote();" }
-        guiEval(win, "aiChatDone('" + escapeJS(r["content"]) + "'); " + doneMsgT)
+        // 思考过程随最终回答一并回传前端持久显示；空值归一为空串
+        var reasonT = r["reasoning"]
+        if reasonT == undefined { reasonT = "" }
+        guiEval(win, "aiChatDone('" + escapeJS(r["content"]) + "', '" + escapeJS(reasonT) + "'); " + doneMsgT)
     } else {
         guiEval(win, "aiChatError('" + escapeJS(r["err"]) + "')")
     }
@@ -862,10 +1010,18 @@ func aiCfgTestTask(d) {
 
 /// aiSseLine 处理一行 SSE 数据（流式全局状态机）。
 /// 依赖全局：aiFullG（累计内容）、aiTcAccG（tool_calls 分片累积）、
-/// aiDoneG（收到 [DONE]）、aiErrBodyG（API 错误）、aiOnDeltaG（增量回调）。
+/// aiDoneG（收到 [DONE] 或 finish_reason）、aiErrBodyG（API 错误）、
+/// aiReasonG（reasoning_content 累积，DeepSeek R1/Qwen3 thinking 等）、
+/// aiOnDeltaG（增量回调）。
+/// 健壮性约定（借鉴 xxmodels 多上游踩坑经验）：
+/// - "data:x" 与 "data: x" 都接受；注释行/空行/事件行忽略；
+/// - 错误兼容 {"error":{"message":..}} 与 {"error":".."} 两种形态；
+/// - finish_reason 非空即结束（部分 provider 不发 [DONE] 直接关流）；
+/// - tool_calls 无 index 时按 id 归组（无 id 续写最后条目）。
 func aiSseLine(line) {
-    if !strStartsWith(line, "data: ") { return }
-    var payload = strTrim(strSub(line, 6))
+    if !strStartsWith(line, "data:") { return }
+    var payload = strTrim(strSub(line, 5))
+    if payload == "" { return }
     if payload == "[DONE]" {
         aiDoneG = true
         return
@@ -877,13 +1033,28 @@ func aiSseLine(line) {
         return
     }
     if d["error"] != undefined {
-        aiErrBodyG = toStr(d["error"]["message"])
+        // 错误形态兼容：{"error":{"message":".."}} 或 {"error":".."}
+        var eMsgT = undefined
+        try {
+            eMsgT = d["error"]["message"]
+        } catch (e2) {
+            eMsgT = undefined
+        }
+        if eMsgT == undefined {
+            eMsgT = d["error"]
+        }
+        aiErrBodyG = toStr(eMsgT)
         return
     }
     var ch = d["choices"]
     if ch == undefined || len(ch) == 0 { return }
     var delta = ch[0]["delta"]
     if delta == undefined { return }
+    // finish_reason 非空即结束流（部分 provider 发完 finish 块直接关流、不发 [DONE]）
+    var rfT = ch[0]["finish_reason"]
+    if rfT != undefined && rfT != "" {
+        aiDoneG = true
+    }
     if delta["content"] != undefined && delta["content"] != "" {
         aiFullG = aiFullG + delta["content"]
         if len(aiFullG) >= aiLastEmitLenG + 24 {
@@ -891,12 +1062,35 @@ func aiSseLine(line) {
             aiOnDeltaG("content", aiFullG)
         }
     }
+    // reasoning_content 捕获（DeepSeek R1 / Qwen3 thinking 等思考模型）+ 节流回调
+    // （思考过程实时显示给用户——思考型模型正文为空时，用户至少能看到模型在想什么）
+    var drcT = delta["reasoning_content"]
+    if drcT != undefined && drcT != "" {
+        aiReasonG = aiReasonG + drcT
+        if len(aiReasonG) >= aiLastReasonEmitG + 24 {
+            aiLastReasonEmitG = len(aiReasonG)
+            aiOnDeltaG("reasoning", aiReasonG)
+        }
+    }
     var dtc = delta["tool_calls"]
     if dtc != undefined && len(dtc) > 0 {
         for var k = 0; k < len(dtc); k = k + 1 {
             var t = dtc[k]
             var ti = t["index"]
-            if ti == undefined { ti = 0 }
+            if ti == undefined {
+                // 无 index：有 id 则按 id 归组（已存在→续写；新 id→新建）；无 id→续写最后条目
+                var tidT = t["id"]
+                if tidT != undefined && tidT != "" {
+                    ti = -1
+                    for var g = 0; g < len(aiTcAccG); g = g + 1 {
+                        if aiTcAccG[g]["id"] == tidT { ti = g; break }
+                    }
+                    if ti == -1 { ti = len(aiTcAccG) }
+                } else {
+                    ti = len(aiTcAccG) - 1
+                    if ti < 0 { ti = 0 }
+                }
+            }
             while len(aiTcAccG) <= ti {
                 push(aiTcAccG, {id: "", name: "", args: ""})
             }
@@ -918,8 +1112,9 @@ func aiSseLine(line) {
 
 /// aiChatStreamOnce 流式调用 LLM（curl 子进程 + SSE 增量解析）。
 /// onDelta("content", 累计全文) 实时回调（≥24 字符节流）；收尾必补发一次。
+/// withTools=false 时不挂载工具定义（工具轮数耗尽后的最终回答请求用）。
 /// 返回值同 aiChatOnce；curl 不可用时返回带 fallback:true，调用方回退整段模式。
-func aiChatStreamOnce(cfg, messages, onDelta) {
+func aiChatStreamOnce(cfg, messages, onDelta, withTools) {
     var url = cfg["baseURL"]
     if !strEndsWith(url, "/") { url = url + "/" }
     url = url + "chat/completions"
@@ -928,8 +1123,10 @@ func aiChatStreamOnce(cfg, messages, onDelta) {
     bodyMap["messages"] = messages
     bodyMap["temperature"] = 0.3
     bodyMap["stream"] = true
-    var toolsVal = jsonDecode(aiToolDefs())
-    if !isErr(toolsVal) { bodyMap["tools"] = toolsVal }
+    if withTools {
+        var toolsVal = jsonDecode(aiToolDefs())
+        if !isErr(toolsVal) { bodyMap["tools"] = toolsVal }
+    }
     ensureTempDir()
     writeFile("temp/.ai_body.json", jsonEncode(bodyMap))
     var key = aiDecryptField(cfg["apiKey"])
@@ -945,12 +1142,15 @@ func aiChatStreamOnce(cfg, messages, onDelta) {
     aiStopG = false
     // 初始化流式全局状态
     aiFullG = ""
+    aiReasonG = ""
     aiTcAccG = []
     aiDoneG = false
     aiErrBodyG = ""
     aiFinishG = ""
     aiLastEmitLenG = 0
+    aiLastReasonEmitG = 0
     aiSseBufG = ""
+    aiRawG = ""
     aiOnDeltaG = onDelta
     var rawHeadG = ""
     var guard = 0
@@ -960,6 +1160,12 @@ func aiChatStreamOnce(cfg, messages, onDelta) {
         if chunk != "" {
             if len(rawHeadG) < 400 { rawHeadG = rawHeadG + chunk }
             aiSseBufG = aiSseBufG + chunk
+            // 原始 SSE 留痕：保留尾部 64KB（部分 provider 的流式行为差异要靠真实
+            // chunk 存档对比——xxmodels 经验："每接一家新上游先抓一次原始 chunk"）
+            aiRawG = aiRawG + chunk
+            if len(aiRawG) > 65536 {
+                aiRawG = strSub(aiRawG, len(aiRawG) - 65536)
+            }
             var nl = strFind("\n", aiSseBufG)
             while nl >= 0 {
                 var line = strSub(aiSseBufG, 0, nl)
@@ -990,23 +1196,39 @@ func aiChatStreamOnce(cfg, messages, onDelta) {
     onDelta("content", aiFullG)
     aiProcG = undefined
     if aiErrBodyG != "" {
+        // API 层错误：留痕原始 SSE（诊断 provider 流式行为差异的关键证据）
+        ensureTempDir()
+        writeFile("temp/.ai_last_sse.txt", aiRawG)
         return {ok: false, err: "API 错误: " + aiErrBodyG}
     }
     if !aiDoneG && aiFullG == "" && len(aiTcAccG) == 0 {
         // 没有任何有效 SSE 数据：多半是 HTTP 错误（401/404 等）
+        ensureTempDir()
+        writeFile("temp/.ai_last_sse.txt", aiRawG)
         var head = strSub(rawHeadG, 0, 200)
         if head == "" { head = "无响应" }
         return {ok: false, err: "流式响应异常: " + head, fallback: true}
+    }
+    if aiDoneG && aiFullG == "" && len(aiTcAccG) == 0 && aiFinishG == "length" {
+        // 思考耗尽 max_tokens 的典型形态：有 finish_reason=length 但正文为空
+        // （xxmodels 排障口诀：先看 finish_reason，再怀疑链路）
+        return {ok: false, err: "模型输出为空（finish_reason=length：思考/输出耗尽输出预算），可重试或换模型", fallback: true}
     }
     if len(aiTcAccG) > 0 {
         var tcs = []
         for var i = 0; i < len(aiTcAccG); i = i + 1 {
             var t = aiTcAccG[i]
-            push(tcs, {id: t["id"], type: "function", function: {name: t["name"], arguments: t["args"]}})
+            // 部分供应商（如实测 stepfun）流式增量不带 id：为空时合成稳定 id 补位。
+            // API 强校验 tool_calls[].id 必填，且须与 tool 结果的 tool_call_id 一致配对。
+            var tidT = t["id"]
+            if tidT == undefined || tidT == "" {
+                tidT = "call_" + toStr(i)
+            }
+            push(tcs, {id: tidT, type: "function", function: {name: t["name"], arguments: t["args"]}})
         }
-        return {ok: true, content: aiFullG, tool_calls: tcs, stopped: aiStopG}
+        return {ok: true, content: aiFullG, tool_calls: tcs, reasoning: aiReasonG, stopped: aiStopG}
     }
-    return {ok: true, content: aiFullG, stopped: aiStopG}
+    return {ok: true, content: aiFullG, reasoning: aiReasonG, stopped: aiStopG}
 }
 
 // ---- GUI handler：处理来自前端的消息 ----
@@ -1058,11 +1280,13 @@ func onMessageImpl(msg) {
         guiEval(win, "setStatus('已发送 AI 停止信号')")
     }
     elif op == "AI_CONFIRM_RESULT" {
-        // 危险操作确认框应答：data = "<请求ID>\n<yes|no>"（ID 不匹配视为过期应答，忽略）
+        // 危险操作确认卡片应答：data = "<请求ID>\n<yes|no|all>"
+        // （ID 不匹配视为过期应答忽略；"all" = 允许本条并开启本会话后续自动放行）
         var sepC = strFind("\n", data)
         if sepC > 0 {
             if strSub(data, 0, sepC) == aiConfirmIdG {
                 aiConfirmAnsG = strSub(data, sepC + 1)
+                if aiConfirmAnsG == "all" { aiSessionApproveG = true }
             }
         }
     }
@@ -1073,11 +1297,42 @@ func onMessageImpl(msg) {
         } catch (e) {
             return ""
         }
-        setCfgStr("ai.history", d)
+        // 历史上限：只保留最近 60 条（30 轮对话），防止历史文件无限膨胀
+        // （xxmodels 经验：日志/历史类持久化必须有界）
+        if len(d) > 60 {
+            var keepT = []
+            for var i = len(d) - 60; i < len(d); i = i + 1 {
+                push(keepT, d[i])
+            }
+            d = keepT
+        }
+        // 落盘为独立历史文件（与 config.json 同目录：~/.sf/ai_chat_history.json）；
+        // 首次落盘时迁移并清除 config.json 里的旧 ai.history 键
+        var histPathT = aiChatHistPath()
+        var histDirT = dirName(histPathT)
+        if !isDir(histDirT) { makeDir(histDirT) }
+        var firstT = !fileExists(histPathT)
+        writeFile(histPathT, jsonEncode(d))
+        if firstT { removeCfgStr("ai.history") }
     }
     elif op == "AIHIST_GET" {
-        var hist = getCfgStr("ai.history", [])
-        guiEval(win, "aiHistRestore('" + escapeJS(jsonEncode(hist)) + "')")
+        // 读独立历史文件；缺失时从旧版 config.json ai.history 键迁移一次
+        var histT = undefined
+        try {
+            histT = jsonDecode(readFile(aiChatHistPath()))
+        } catch (e) {
+            histT = undefined
+        }
+        if isErr(histT) || histT == undefined {
+            histT = getCfgStr("ai.history", [])
+            if len(histT) > 0 {
+                var histDirT = dirName(aiChatHistPath())
+                if !isDir(histDirT) { makeDir(histDirT) }
+                writeFile(aiChatHistPath(), jsonEncode(histT))
+            }
+            removeCfgStr("ai.history")
+        }
+        guiEval(win, "aiHistRestore('" + escapeJS(jsonEncode(histT)) + "')")
     }
     elif op == "AICHAT" {
         // AI 对话：data = JSON {messages:[{role,content}...]}（前端维护历史）
@@ -1098,9 +1353,13 @@ func onMessageImpl(msg) {
     elif op == "AICFG" {
         // 返回全部 LLM 配置（apiKey 保持密文，前端空着表示未改）；第 3 参为危险操作免确认开关
         loadAiConfigs()
+        // 调试：记录配置读取结果与响应发送（--debug 时写入 temp/sf_editor_debug.log）
+        dbg("AICFG: 读取配置 configs=" + toStr(len(aiConfigsG)) + " active=" + aiActiveNameG)
         var ncT = "false"
         if aiDangerAllowed() { ncT = "true" }
-        guiEval(win, "aiCfgRender('" + escapeJS(jsonEncode(aiConfigsG)) + "', '" + escapeJS(aiActiveNameG) + "', " + ncT + ")")
+        var evalJsT = "aiCfgRender('" + escapeJS(jsonEncode(aiConfigsG)) + "', '" + escapeJS(aiActiveNameG) + "', " + ncT + ")"
+        guiEval(win, evalJsT)
+        dbg("AICFG: 响应已发送（" + toStr(len(evalJsT)) + " 字符）")
     }
     elif op == "AICFG_SAVE" {
         // data = JSON {configs:[...], active:名称, dangerNoConfirm:bool}
@@ -1116,6 +1375,18 @@ func onMessageImpl(msg) {
         setCfgStr("ai.dangerousNoConfirm", d["dangerNoConfirm"] == true)
         saveAiConfigs(d["configs"], d["active"])
         guiEval(win, "aiCfgTestResult(true, '配置已保存')")
+    }
+    elif op == "AICTX" {
+        // 前端上下文同步（打开 AI 面板/发送消息时 aiPushCtx 推送）
+        // data = JSON {code, sel, output, file}，供 get_editor_code / get_output 工具读取。
+        // 此前只有前端推送、后端无接收分支，全局从未赋值，AI 一调这两个工具就 len(undefined) 崩。
+        var dCtx = jsonDecode(data)
+        if !isErr(dCtx) {
+            aiCtxCodeG = dCtx["code"]
+            aiCtxSelG = dCtx["sel"]
+            aiCtxOutputG = dCtx["output"]
+            aiCtxFileG = dCtx["file"]
+        }
     }
     elif op == "AICFG_TEST" {
         // 连接测试：data = JSON {baseURL, apiKey, model}（后台任务发最小请求）
@@ -1430,10 +1701,11 @@ func onMessageImpl(msg) {
             "interp": "Ly8g5a2X56ym5Liy5o+S5YC8CnZhciBuYW1lID0gIldvcmxkIgp2YXIgY291bnQgPSA0MgpwcmludGxuKCJIZWxsbywgJHtuYW1lfSEiKQpwcmludGxuKCJjb3VudCA9ICR7Y291bnQgKyAxfSIpCg==",
             "switch": "Ly8gc3dpdGNoIOivreWPpQp2YXIgZGF5ID0gMwpzd2l0Y2ggZGF5IHsKICAgIGNhc2UgMSB7IHByaW50bG4oIuWRqOS4gCIpIH0KICAgIGNhc2UgMiB7IHByaW50bG4oIuWRqOS6jCIpIH0KICAgIGNhc2UgMyB7IHByaW50bG4oIuWRqOS4iSIpIH0KICAgIGRlZmF1bHQgeyBwcmludGxuKCLlhbbku5YiKSB9Cn0K",
             "loop": "Ly8g5b6q546v5LiO6YGN5Y6GCnZhciBhcnIgPSBbMTAsIDIwLCAzMF0KZm9yIHYgaW4gYXJyIHsgcHJpbnRsbih2KSB9CmZvciBpLCB2IGluIGFyciB7IHByaW50bG4oaSwgdikgfQpmb3IgaSA6PSAwOyBpIDwgMzsgaSsrIHsgcHJpbnRsbihpKSB9CnZhciBtID0gbWFweyJhIjogMSwgImIiOiAyfQpmb3IgaywgdiBpbiBtIHsgcHJpbnRsbihrLCB2KSB9Cg==",
-            "trycatch": "Ly8g5byC5bi45aSE55CGCmZ1bmMgZGl2aWRlKGEsIGIpIHsKICAgIGlmIGIgPT0gMCB7IHJldHVybiBlcnJvcigi6Zmk6Zu26ZSZ6K+vIikgfQogICAgcmV0dXJuIGEgLyBiCn0KCnZhciByID0gZGl2aWRlKDEwLCAwKQppZiBpc0VycihyKSB7CiAgICBwcmludGxuKCLplJnor686IiwgcikKfSBlbHNlIHsKICAgIHByaW50bG4oIue7k+aenDoiLCByKQp9Cgp0cnkgewogICAgdGhyb3cgIuiHquWumuS5ieW8guW4uCIKfSBjYXRjaCAoZSkgewogICAgcHJpbnRsbigi5o2V6I63OiIsIGUpCn0gZmluYWxseSB7CiAgICBwcmludGxuKCJmaW5hbGx5IikKfQo=",
+            "trycatch": "Ly8gPT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09Ci8vIOW8guW4uOWkhOeQhuS4jiBkZWZlciDlrozlhajmjIfljZcKLy8gU2ZsYW5nIOacieS4ieenjemUmeivr+WkhOeQhuaJi+aute+8jOWPr+S7pea3t+WQiOOAgeW1jOWll+S9v+eUqO+8mgovLyAgIDEuIGVycm9yIOWvueixoe+8iOi/lOWbnuWAvOmjjuagvO+8ie+8muWHveaVsOi/lOWbniBlcnJvcu+8jOiwg+eUqOaWueeUqCBpc0VyciDmo4Dmn6UKLy8gICAyLiB0cnkvY2F0Y2gvZmluYWxsee+8iOW8guW4uOmjjuagvO+8ie+8mnRocm93IOaKm+WHuu+8jGNhdGNoIOaNleiOtwovLyAgIDMuIGRlZmVy77yI5bu26L+f5omn6KGM77yJ77ya5Ye95pWw6YCA5Ye65pe26YCG5bqP5omn6KGM77yM5q2j5bi46L+U5Zue5oiW5byC5bi46YCA5Ye66YO95omn6KGMCi8vID09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PQoKLy8gLS0tLS0tLS0tLSAxLiBlcnJvciDlr7nosaHpo47moLzvvJrlj6/pooTmnJ/nmoTkuJrliqHplJnor68gLS0tLS0tLS0tLQovLyDnuqblrprvvJrosIPnlKjmlrnog73mraPluLjlpITnkIbnmoTplJnor6/ov5Tlm54gZXJyb3Ig5a+56LGh77yM6ICM5LiN5piv5oqb5byC5bi4CmZ1bmMgZGl2aWRlKGEsIGIpIHsKICAgIGlmIGIgPT0gMCB7IHJldHVybiBlcnJvcigi6Zmk5pWw5LiN6IO95Li66Zu2IikgfQogICAgcmV0dXJuIGEgLyBiCn0KCnZhciByID0gZGl2aWRlKDEwLCAwKQppZiBpc0VycihyKSB7CiAgICBwcmludGxuKCIxLiBlcnJvcuWvueixoToiLCByKQp9IGVsc2UgewogICAgcHJpbnRsbigiMS4g57uT5p6cOiIsIHIpCn0KCi8vIGVycm9yIOWvueixoeeahOWIpOWIq+S4juWPlua2iOaBr++8mmlzRXJyIOWIpOaWre+8jGdldEVyclN0ciDlj5bmlofmnKwKdmFyIGUwID0gZXJyb3IoIua1i+ivlea2iOaBryIpCnByaW50bG4oIjIuIHR5cGVOYW1lOiIsIHR5cGVOYW1lKGUwKSwgIiBpc0VycjoiLCBpc0VycihlMCksICIgZ2V0RXJyU3RyOiIsIGdldEVyclN0cihlMCkpCnByaW50bG4oIiAgIGlzRXJyKOaZrumAmuWAvCk6IiwgaXNFcnIoImFiYyIpLCBpc0Vycig0MikpCgovLyAtLS0tLS0tLS0tIDMuIHRyeS9jYXRjaC9maW5hbGx5IOWfuuehgCAtLS0tLS0tLS0tCnRyeSB7CiAgICB0aHJvdyAi6Ieq5a6a5LmJ5byC5bi4Igp9IGNhdGNoIChlKSB7CiAgICBwcmludGxuKCIzLiDmjZXojrc6IiwgZSkKfSBmaW5hbGx5IHsKICAgIHByaW50bG4oIiAgIGZpbmFsbHnvvJrml6DorrrmmK/lkKblvILluLjpg73miafooYwiKQp9CgovLyB0aHJvdyDlj6/ku6Xmipvku7vmhI/lgLzvvJvmipsgbWFwIOWPr+S7peW4puS4iumUmeivr+eggeetiee7k+aehOWMluS/oeaBrwpmdW5jIGFwaSgpIHsKICAgIHRocm93IHsiY29kZSI6IDUwMCwgIm1zZyI6ICLmnI3liqHlmajlhoXpg6jplJnor68ifQp9CnRyeSB7CiAgICBhcGkoKQp9IGNhdGNoIChlKSB7CiAgICBwcmludGxuKCI0LiDnu5PmnoTljJblvILluLggdHlwZU5hbWU6IiwgdHlwZU5hbWUoZSksICIgY29kZToiLCBlWyJjb2RlIl0sICIgbXNnOiIsIGVbIm1zZyJdKQp9CgovLyDov5DooYzml7blvILluLjvvIjlpoLpmaTpm7bvvInlkIzmoLfkvJrooqsgY2F0Y2gg5o6l5L2P77ybZSDmmK8gZXJyb3Ig5a+56LGh77yMZ2V0RXJyU3RyIOWQq+ihjOWPt+S4juWPr+iDveWOn+WboAp0cnkgewogICAgdmFyIHggPSAxIC8gMAp9IGNhdGNoIChlKSB7CiAgICBwcmludGxuKCI1LiDov5DooYzml7blvILluLg6IiwgZ2V0RXJyU3RyKGUpKQp9CgovLyAtLS0tLS0tLS0tIDYuIHRyeSArIGZpbmFsbHnvvIjkuI3lhpkgY2F0Y2jvvInvvJrmuIXnkIbkvYbkuI3mi6bmiKogLS0tLS0tLS0tLQovLyDlhoXlsYLmsqHmnIkgY2F0Y2jvvIxmaW5hbGx5IOaJp+ihjOWQjuW8guW4uOe7p+e7reWQkeS4iuS8oO+8jOeUseWkluWxguaOpeS9jwp0cnkgewogICAgdHJ5IHsKICAgICAgICB0aHJvdyAi56m/6YCP5byC5bi4IgogICAgfSBmaW5hbGx5IHsKICAgICAgICBwcmludGxuKCI2LiBmaW5hbGx5IOaJp+ihjO+8iOW8guW4uOacquiiq+aLpuaIqu+8jOe7p+e7reS4iuS8oO+8iSIpCiAgICB9Cn0gY2F0Y2ggKGUpIHsKICAgIHByaW50bG4oIiAgIOWkluWxguaNleiOt+WIsOepv+mAj+eahDoiLCBlKQp9CgovLyAtLS0tLS0tLS0tIDcuIOW1jOWll++8muWGheWxgiBjYXRjaCDovazmipvvvIjooaXkuIrkuIvmlofvvInvvIzlpJblsYLmjqXmiYsgLS0tLS0tLS0tLQpmdW5jIGlubmVyKCkgewogICAgdHJ5IHsKICAgICAgICB0aHJvdyAi5YaF5bGC5byC5bi4IgogICAgfSBjYXRjaCAoZSkgewogICAgICAgIHByaW50bG4oIjcuIOWGheWxguaNleiOtzoiLCBlKQogICAgICAgIHRocm93ICLlhoXlsYLovazmipso5bey6KGl5YWF5LiK5LiL5paHKSIgICAvLyBjYXRjaCDph4zlj6/ku6Xlho0gdGhyb3fvvIzkvKDnu5nlpJblsYIKICAgIH0KfQp0cnkgewogICAgaW5uZXIoKQp9IGNhdGNoIChlKSB7CiAgICBwcmludGxuKCIgICDlpJblsYLmjZXojrc6IiwgZSkKfQoKLy8gLS0tLS0tLS0tLSA4LiBmaW5hbGx5IOWcqCBjYXRjaCDovazmipvlkI7ku43miafooYwgLS0tLS0tLS0tLQovLyDlrozmlbTpobrluo/vvJpjYXRjaCDkuLvkvZMg4oaSIGZpbmFsbHkg4oaSIOW8guW4uOe7p+e7reS4iuaKmwpmdW5jIG1pZCgpIHsKICAgIHRyeSB7CiAgICAgICAgdGhyb3cgIuWOn+Wni+W8guW4uCIKICAgIH0gY2F0Y2ggKGUpIHsKICAgICAgICBwcmludGxuKCI4LiBtaWQg5o2V6I63OiIsIGUpCiAgICAgICAgdGhyb3cgIm1pZCDovazmipsiCiAgICB9IGZpbmFsbHkgewogICAgICAgIHByaW50bG4oIiAgIG1pZCBmaW5hbGx577yIY2F0Y2gg6L2s5oqb5ZCO5LuN5omn6KGM77yJIikKICAgIH0KfQp0cnkgewogICAgbWlkKCkKfSBjYXRjaCAoZSkgewogICAgcHJpbnRsbigiICAg5aSW5bGC5o2V6I63OiIsIGUpCn0KCi8vIC0tLS0tLS0tLS0gOS4gY2F0Y2gg6YeM5Y+v5Lul5YaN5bWM5aWX5a6M5pW055qEIHRyeS9jYXRjaC9maW5hbGx5IC0tLS0tLS0tLS0KdHJ5IHsKICAgIHRocm93ICLlpJblsYLlvILluLgiCn0gY2F0Y2ggKGUpIHsKICAgIHByaW50bG4oIjkuIOWkluWxguaNleiOtzoiLCBlKQogICAgdHJ5IHsKICAgICAgICB0aHJvdyAi5YaF5bGCKGNhdGNo6YeM5oqb5Ye6KSIKICAgIH0gY2F0Y2ggKGUyKSB7CiAgICAgICAgcHJpbnRsbigiICAg5bWM5aWX5o2V6I63OiIsIGUyKQogICAgfSBmaW5hbGx5IHsKICAgICAgICBwcmludGxuKCIgICDltYzlpZcgZmluYWxseSIpCiAgICB9Cn0KCi8vIC0tLS0tLS0tLS0gMTAuIGRlZmVyIOWfuuehgO+8muWkmuS4qiBkZWZlciDpgIbluo/miafooYzvvIjlkI7ms6jlhozlhYjmiafooYzvvIkgLS0tLS0tLS0tLQpmdW5jIGRlbW8oKSB7CiAgICBkZWZlciBwcmludGxuKCIgICBkZWZlciAxIikKICAgIGRlZmVyIHByaW50bG4oIiAgIGRlZmVyIDIiKQogICAgcHJpbnRsbigiMTAuIGRlbW8g5Li75L2TIikKICAgIHJldHVybiA0Mgp9CnByaW50bG4oIiAgICBkZW1vIOi/lOWbnjoiLCBkZW1vKCkpCi8vIOi+k+WHuumhuuW6j++8mmRlbW8g5Li75L2TIOKGkiBkZWZlciAyIOKGkiBkZWZlciAxIOKGkiBkZW1vIOi/lOWbnjogNDIKCi8vIGRlZmVyIOS5n+WPr+S7peazqOWGjOWMv+WQjeWHveaVsO+8iOmXreWMhe+8ie+8jOWPmOmHj+WcqCBkZWZlciDmiafooYzml7bmiY3or7vlj5YKZnVuYyBjb3VudGVyKCkgewogICAgdmFyIG4gPSAwCiAgICBkZWZlciBmdW5jKCkgeyBwcmludGxuKCIgICBkZWZlciDml7YgbiA9IiwgbikgfSgpCiAgICBuID0gMTAwCiAgICByZXR1cm4gbgp9CnByaW50bG4oIjExLiBjb3VudGVyIOi/lOWbnjoiLCBjb3VudGVyKCkpICAgLy8gZGVmZXIg5omT5Y2wIG4gPSAxMDDvvIzkuI3mmK/ms6jlhozml7bnmoQgMAoKLy8gLS0tLS0tLS0tLSAxMi4gZGVmZXIg6Leo6LCD55So5bin77ya5qCI5bGV5byA6YCG5bqP77yM5byC5bi46Lev5b6E5ZCM5qC35omn6KGMIC0tLS0tLS0tLS0KZnVuYyBkZWVwKCkgewogICAgZGVmZXIgcHJpbnRsbigiICAgZGVlcCBkZWZlcu+8iOacgOWFiOaJp+ihjO+8iSIpCiAgICB0aHJvdyAiZGVlcCDmipvlh7oiCn0KZnVuYyBtaWQyKCkgewogICAgZGVmZXIgcHJpbnRsbigiICAgbWlkMiBkZWZlciIpCiAgICBkZWVwKCkKfQp0cnkgewogICAgbWlkMigpCn0gY2F0Y2ggKGUpIHsKICAgIHByaW50bG4oIjEyLiDmjZXojrc6IiwgZSkKfQovLyDovpPlh7rpobrluo/vvJpkZWVwIGRlZmVyIOKGkiBtaWQyIGRlZmVyIOKGkiDmjZXojrfvvIjnprvlvILluLjotorov5HnmoQgZGVmZXIg6LaK5YWI5omn6KGM77yJCgovLyAtLS0tLS0tLS0tIDEzLiByZXR1cm4v5b6q546v6YCA5Ye65pe2IGZpbmFsbHkg5ZKMIGRlZmVyIOmDveS8muaJp+ihjCAtLS0tLS0tLS0tCnZhciBsb2dUID0gW10KZnVuYyBmaW5kRmlyc3QoYXJyKSB7CiAgICBkZWZlciBwdXNoKGxvZ1QsICJkZWZlciIpCiAgICB0cnkgewogICAgICAgIGZvciB2IGluIGFyciB7CiAgICAgICAgICAgIGlmIHYgPT0gMiB7IHJldHVybiAi5om+5YiwIiArIHRvU3RyKHYpIH0KICAgICAgICB9CiAgICAgICAgcmV0dXJuICLmsqHmib7liLAiCiAgICB9IGZpbmFsbHkgewogICAgICAgIHB1c2gobG9nVCwgImZpbmFsbHkiKQogICAgfQp9CmxvZ1QgPSBbXQpwcmludGxuKCIxMy4iLCBmaW5kRmlyc3QoWzEsIDIsIDNdKSwgIiDmiafooYzpobrluo86IiwgbG9nVCkKLy8g6aG65bqP77yacmV0dXJuIOinpuWPkSBmaW5hbGx577yM5Ye95pWw6YCA5Ye65YaN6Kem5Y+RIGRlZmVyCgovLyAtLS0tLS0tLS0tIDE0LiBkZWZlciDnmoTmnIDlpKfku7flgLzvvJrlvILluLjot6/lvoTkuIvnmoTotYTmupDmuIXnkIYgLS0tLS0tLS0tLQp2YXIgcmVzVCA9IFtdCmZ1bmMgd29ya2VyKG9rKSB7CiAgICBkZWZlciBwdXNoKHJlc1QsICJ3b3JrZXLmuIXnkIYob2s9IiArIHRvU3RyKG9rKSArICIpIikKICAgIGlmICFvayB7IHRocm93ICJ3b3JrZXIg5aSx6LSlIiB9CiAgICByZXR1cm4gIuaIkOWKnyIKfQp0cnkgewogICAgcHJpbnRsbigiMTQuIHdvcmtlcih0cnVlKToiLCB3b3JrZXIodHJ1ZSkpCiAgICBwcmludGxuKCIgICAgd29ya2VyKGZhbHNlKToiLCB3b3JrZXIoZmFsc2UpKQp9IGNhdGNoIChlKSB7CiAgICBwcmludGxuKCIgICAg5o2V6I63OiIsIGUpCn0KcHJpbnRsbigiICAgIOS4pOasoSB3b3JrZXIg55qEIGRlZmVyIOmDveaJp+ihjOS6hjoiLCByZXNUKQovLyB3b3JrZXIoZmFsc2UpIOaKm+S6huW8guW4uO+8jOS9huWug+eahCBkZWZlciDku43nhLbmiafooYzigJTigJTmlofku7blhbPpl63jgIHplIHph4rmlL7nrYnmuIXnkIblhpnlnKjov5nph4wKCi8vIC0tLS0tLS0tLS0gMTUuIOa3t+eUqOimgeeCue+8mmVycm9yIOi/lOWbnuWAvOS4jeS8muinpuWPkSBjYXRjaCAtLS0tLS0tLS0tCi8vIGVycm9yIOaYr+aZrumAmui/lOWbnuWAvO+8jOWPquaciSB0aHJvdyDmiY3op6blj5EgY2F0Y2jigJTigJTkuKTnp43po47moLzlj6/lnKjlkIzkuIDkuKogdHJ5IOmHjOW5tuWtmO+8mgovLyDlh73mlbDlhoXpg6jnlKggdGhyb3cg6KGo56S6IuaEj+WkliLvvIznlKggcmV0dXJuIGVycm9yIOihqOekuiLpooTmnJ/lhoXnmoTlpLHotKUiCmZ1bmMgcmlza3kocykgewogICAgaWYgcyA9PSAiYmFkIiB7IHRocm93ICLlj4LmlbDpnZ7ms5UiIH0KICAgIGlmIHMgPT0gImVtcHR5IiB7IHJldHVybiBlcnJvcigi5YaF5a655Li656m6IikgfQogICAgcmV0dXJuICJPSzoiICsgcwp9CmZ1bmMgaGFuZGxlKHMpIHsKICAgIHRyeSB7CiAgICAgICAgdmFyIHIgPSByaXNreShzKQogICAgICAgIGlmIGlzRXJyKHIpIHsKICAgICAgICAgICAgcHJpbnRsbigiMTUuIFsiLCBzLCAiXSBlcnJvcuWvueixoToiLCByKQogICAgICAgIH0gZWxzZSB7CiAgICAgICAgICAgIHByaW50bG4oIiAgICBbIiwgcywgIl0g5oiQ5YqfOiIsIHIpCiAgICAgICAgfQogICAgfSBjYXRjaCAoZSkgewogICAgICAgIHByaW50bG4oIiAgICBbIiwgcywgIl0g5byC5bi4OiIsIGUpCiAgICB9Cn0KaGFuZGxlKCJnb29kIikgICAgLy8g5oiQ5Yqf6Lev5b6ECmhhbmRsZSgiYmFkIikgICAgIC8vIOW8guW4uOi3r+W+hO+8iGNhdGNoIOaOpeS9j++8iQpoYW5kbGUoImVtcHR5IikgICAvLyBlcnJvciDlr7nosaHot6/lvoTvvIhpc0VyciDmjqXkvY/vvIkKCnByaW50bG4oIj09PSDlhajpg6jnpLrkvovmiafooYzlrozmr5UgPT09IikK",
             "oop": "Ly8g6Z2i5ZCR5a+56LGhCmZ1bmMgQ291bnRlcihzdGFydCkgewogICAgdmFyIHNlbGYgPSB7dmFsdWU6IHN0YXJ0fQogICAgc2VsZi5pbmMgPSBmdW5jKHNlbGYsIG4pIHsgc2VsZi52YWx1ZSA9IHNlbGYudmFsdWUgKyBuOyByZXR1cm4gc2VsZi52YWx1ZSB9CiAgICBzZWxmLmdldCA9IGZ1bmMoc2VsZikgeyByZXR1cm4gc2VsZi52YWx1ZSB9CiAgICByZXR1cm4gc2VsZgp9Cgp2YXIgYyA9IENvdW50ZXIoMTApCnByaW50bG4oYy5pbmMoNSkpICAvLyAxNQpwcmludGxuKGMuZ2V0KCkpICAgLy8gMTUK",
             "concurrency": "Ly8g5bm25Y+RCnZhciBjaCA9IG5ld0NoYW5uZWwoKQoKZnVuYyB3b3JrZXIoY2gpIHsKICAgIGZvciBpIDo9IDA7IGkgPCAzOyBpKysgewogICAgICAgIGNoYW5TZW5kKGNoLCBpKQogICAgICAgIHNsZWVwKDAuMSkKICAgIH0KICAgIGNoYW5TZW5kKGNoLCAtMSkKfQoKcnVuIHdvcmtlcihjaCkKCndoaWxlIHRydWUgewogICAgdmFyIHYgPSBjaGFuUmVjdihjaCkKICAgIGlmIHYgPCAwIHsgYnJlYWsgfQogICAgcHJpbnRsbigi5pS25YiwOiIsIHYpCn0KcHJpbnRsbigi5a6M5oiQIikK",
             "csvdb": "Ly8gQ1NWIOaVsOaNruW6k+afpeivogp3cml0ZUZpbGUoInRlbXAvZGVtby5jc3YiLCAibmFtZSxhZ2UsY2l0eQpBbGljZSwzMCxCZWlqaW5nCkJvYiwyNSxTaGFuZ2hhaQoiKQoKdmFyIGRiID0gZGJDb25uZWN0KCJjc3YiLCAidGVtcC9kZW1vLmNzdiIpCmlmIGlzRXJyKGRiKSB7IHByaW50bG4oZGIpOyBleGl0KDEpIH0KCnByaW50bG4oZGJRdWVyeShkYiwgIlNFTEVDVCAqIEZST00gZGVtbyBXSEVSRSBhZ2UgPiAyNiIpKQpwcmludGxuKGRiUXVlcnkoZGIsICJTRUxFQ1QgY2l0eSwgQ09VTlQoKikgQVMgY250IEZST00gZGVtbyBHUk9VUCBCWSBjaXR5IikpCg==",
+            "sqlite": "Ly8g5pWw5o2u5bqT5pON5L2c77yIU1FMaXRlIOWGheWtmOW6k++8jOWFjeWuieijheebtOaOpei/kOihjO+8iQovLyDlhbbku5bmlbDmja7lupPlj6rpnIDmjaLov57mjqXkuLLvvJpNeVNRTCAvIFBvc3RncmVTUUwgLyBTUUwgU2VydmVyIC8gT3JhY2xlCgovLyAxLiDov57mjqXvvIjlpLHotKXov5Tlm54gZXJyb3Ig5a+56LGh77yM55SoIGlzRXJyIOajgOafpe+8iQp2YXIgZGIgPSBkYkNvbm5lY3QoInNxbGl0ZTMiLCAiOm1lbW9yeToiKQppZiBpc0VycihkYikgeyBwcmludGxuKGRiKTsgZXhpdCgxKSB9CgovLyAyLiDlu7rooaggLyDmj5LlhaXvvIg/IOWNoOS9jeespumYsuazqOWFpe+8jOi/lOWbnuW9seWTjeihjOaVsO+8iQpkYkV4ZWMoZGIsICJDUkVBVEUgVEFCTEUgdXNlcnMgKGlkIElOVEVHRVIgUFJJTUFSWSBLRVksIG5hbWUgVEVYVCwgYWdlIElOVCwgY2l0eSBURVhUKSIpCmRiRXhlYyhkYiwgIklOU0VSVCBJTlRPIHVzZXJzIChuYW1lLCBhZ2UsIGNpdHkpIFZBTFVFUyAoPywgPywgPykiLCAiQWxpY2UiLCAzMCwgIuWMl+S6rCIpCmRiRXhlYyhkYiwgIklOU0VSVCBJTlRPIHVzZXJzIChuYW1lLCBhZ2UsIGNpdHkpIFZBTFVFUyAoPywgPywgPykiLCAiQm9iIiwgMjUsICLkuIrmtbciKQpkYkV4ZWMoZGIsICJJTlNFUlQgSU5UTyB1c2VycyAobmFtZSwgYWdlLCBjaXR5KSBWQUxVRVMgKD8sID8sID8pIiwgIkNhcm9sIiwgMjgsICLljJfkuqwiKQoKLy8gMy4g5p+l6K+i77yaZGJRdWVyeSDov5Tlm54gbWFwIOaVsOe7hO+8iOWIl+WQjSAtPiDlgLzvvIkKdmFyIHJvd3MgPSBkYlF1ZXJ5KGRiLCAiU0VMRUNUIGlkLCBuYW1lLCBjaXR5IEZST00gdXNlcnMgV0hFUkUgYWdlID49ID8gT1JERVIgQlkgaWQiLCAyNikKcHJpbnRsbigi5bm06b6EPj0yNiDnmoTnlKjmiLc6Iiwgcm93cykKcHJpbnRsbigi6aaW6KGM5aeT5ZCNOiIsIHJvd3NbMF1bIm5hbWUiXSkKCi8vIDQuIOabtOaWsCAvIOWIoOmZpAp2YXIgbiA9IGRiRXhlYyhkYiwgIlVQREFURSB1c2VycyBTRVQgY2l0eSA9ID8gV0hFUkUgbmFtZSA9ID8iLCAi5rex5ZyzIiwgIkJvYiIpCnByaW50bG4oIuabtOaWsOihjOaVsDoiLCBuKQpwcmludGxuKGRiRXhlYyhkYiwgIkRFTEVURSBGUk9NIHVzZXJzIFdIRVJFIG5hbWUgPSA/IiwgIkNhcm9sIiksICLooYzlt7LliKDpmaQiKQoKLy8gNS4g6IGa5ZCI5p+l6K+iCnByaW50bG4oIuaAu+S6uuaVsDoiLCBkYlF1ZXJ5Q291bnQoZGIsICJTRUxFQ1QgQ09VTlQoKikgRlJPTSB1c2VycyIpKQoKLy8gNi4gZGJRdWVyeVJlY3Mg6L+U5Zue5LqM57u05pWw57uE77yI6aaW6KGM5Li65YiX5ZCN77yM6YCC5ZCI5a+85Ye66KGo5qC877yJCnByaW50bG4oZGJRdWVyeVJlY3MoZGIsICJTRUxFQ1QgbmFtZSwgY2l0eSBGUk9NIHVzZXJzIikpCgovLyA3LiDmibnph4/mj5LlhaXnlKggZGJFeGVjQmF0Y2jvvIjlvZPliY3ku4UgT3JhY2xlIOaUr+aMge+8jFNRTGl0ZSDnlKjlvqrnjq8gKyBkYkV4ZWPvvIkKLy8gZGJFeGVjQmF0Y2goZGIsICJJTlNFUlQgSU5UTyB1c2VycyAobmFtZSwgYWdlKSBWQUxVRVMgKD8sID8pIiwgW1siRGF2ZSIsIDQwXSwgWyJFdmUiLCAyMl1dKQoKLy8gOC4g5YWz6Zet6L+e5o6lCmRiQ2xvc2UoZGIpCnByaW50bG4oIuWujOaIkCIpCg==",
         }
         var name = data
         var b64 = tplMap[name]
@@ -1468,7 +1740,7 @@ func onMessageImpl(msg) {
         }
         var parsed = jsonDecode(jsonStr)
         if isErr(parsed) {
-            guiEval(win, "alert('配置解析失败: " + escapeJS(toStr(parsed)) + "')")
+            guiEval(win, "uiAlert('配置解析失败: " + escapeJS(toStr(parsed)) + "')")
             return
         }
         saveSshServers(parsed, activeN)
@@ -1680,12 +1952,20 @@ ensureTempDir()
 loadXtermAssets()
 loadSshServers()
 
-// 解析命令行参数：--debug/-debug 开启调试；第一个非 -- 开头参数为预加载文件
+// 解析命令行参数：--debug/-debug 开启调试；第一个非 -- 开头参数为预加载文件；
+// 亦支持 -file=X / --file=X 显式指定预载文件
 var initFile = ""
 var args = argsG
 for a in args {
     if a == "--debug" || a == "-debug" {
         debugMode = true
+    } elif strStartsWith(a, "-file=") || strStartsWith(a, "--file=") {
+        // 显式文件开关：取 = 后面的部分（首个 non-switch 参数仍优先）。
+        // 注意 strFind 参数序是 (子串, 原串)
+        var eqPos = strFind("=", a)
+        if initFile == "" && eqPos >= 0 && eqPos + 1 < len(a) {
+            initFile = strSub(a, eqPos + 1)
+        }
     } elif initFile == "" && strSub(a, 0, 2) != "--" {
         initFile = a
     }
@@ -1874,6 +2154,7 @@ html = html + "<div style='padding:4px 12px;color:#888;font-size:11px;border-bot
 html = html + "<div class='tpl-item' onclick=\"loadTpl('oop')\">面向对象</div>"
 html = html + "<div class='tpl-item' onclick=\"loadTpl('concurrency')\">并发</div>"
 html = html + "<div class='tpl-item' onclick=\"loadTpl('csvdb')\">CSV 数据库</div>"
+html = html + "<div class='tpl-item' onclick=\"loadTpl('sqlite')\">数据库操作</div>"
 html = html + "</div>"
 html = html + "</div>"
 html = html + "<div class='sep'></div>"
@@ -1982,7 +2263,7 @@ html = html + "  <div class='ai-head'><b>🤖 AI 助手</b><span style='flex:1'>
 html = html + "  <div class='ai-head' style='padding:6px 12px'>供应商 <input type='checkbox' id='aiCtxToggle' checked title='是否附上当前编辑器代码' style='margin:0 2px 0 0;vertical-align:middle'><span style='margin-right:6px'>附代码</span><select id='aiCfgSel' onchange='aiCfgSelChange(this.value)' style='flex:1;background:#1e1e1e;color:#d4d4d4;border:1px solid #505050;border-radius:4px;padding:3px 6px;font-size:12px'></select></div>"
 html = html + "  <div class='ai-msgs' id='aiMsgs'><div class='ai-m bot ai-empty'>配置 LLM 后即可对话。已注入 Sflang 语言参考与 738 个内置函数索引——AI 可自行查文档、运行验证代码。</div></div>"
 html = html + "  <div class='ai-quick'><button onclick='aiQuick(\"explain\")'>解释选中</button><button onclick='aiQuick(\"fix\")'>修复选中</button><button onclick='aiQuick(\"optimize\")'>优化选中</button><button onclick='aiQuick(\"comment\")'>加注释</button></div>"
-html = html + "  <div class='ai-inputrow'><textarea id='aiInput' placeholder='向 AI 提问（Ctrl+Enter 发送）…'></textarea><button id='aiSend' onclick='aiSend()'>发送</button></div>"
+html = html + "  <div class='ai-inputrow'><textarea id='aiInput' placeholder='向 AI 提问（Enter 发送，Shift+Enter 换行）…'></textarea><button id='aiSend' onclick='aiSend()'>发送</button></div>"
 html = html + "</div>"
 html = html + "<div class='ai-cfg-overlay' id='aiCfgOverlay'>"
 html = html + "  <div class='ai-cfg-box'>"
@@ -1991,7 +2272,7 @@ html = html + "    <label>配置选择</label>"
 html = html + "    <select id='aiCfgSel2' onchange='aiCfgSelChange(this.value)'></select>"
 html = html + "    <label>名称</label>"
 html = html + "    <input id='aiCfgName' placeholder='如 DeepSeek / GLM / 本地 ollama'>"
-html = html + "    <label>Base URL（OpenAI 兼容根地址，以 /v1/ 结尾）</label>"
+html = html + "    <label>Base URL（OpenAI 兼容根地址，含版本段，如 https://api.deepseek.com/v1/、智谱 coding 为 …/api/coding/paas/v4）</label>"
 html = html + "    <input id='aiCfgUrl' placeholder='https://api.deepseek.com/v1/'>"
 html = html + "    <label>API Key（留空保持已存值；仅本地加密存储）</label>"
 html = html + "    <input id='aiCfgKey' type='password' placeholder='sk-…'>"
@@ -2149,7 +2430,10 @@ html = html + "}"
 html = html + "function tabClose(i) {"
 html = html + "  tabSyncActive();"
 html = html + "  var t = tabs[i];"
-html = html + "  if (t.dirty && !confirm('\"' + t.name + '\" 未保存，确定关闭？')) return;"
+html = html + "  if (t.dirty) { uiConfirm('\"' + t.name + '\" 未保存，确定关闭？', function() { tabCloseDo(i); }); return; }"
+html = html + "  tabCloseDo(i);"
+html = html + "}"
+html = html + "function tabCloseDo(i) {"
 html = html + "  tabs.splice(i, 1);"
 html = html + "  if (tabs.length === 0) { tabNew('未命名.sf', '', '', false); clearOutput(); document.getElementById('status').textContent = '就绪'; return; }"
 html = html + "  if (i < activeTab) activeTab--;"
@@ -2915,8 +3199,11 @@ html = html + "}"
 
 html = html + "function loadTpl(name) {"
 html = html + "  var hasContent = document.getElementById('editor').value.trim().length > 0;"
-html = html + "  if (hasContent && isDirty && !confirm('当前内容未保存，是否替换？')) return;"
 html = html + "  document.getElementById('tplMenu').style.display = 'none';"
+html = html + "  if (hasContent && isDirty) { uiConfirm('当前内容未保存，是否替换？', function() { loadTplDo(name); }); return; }"
+html = html + "  loadTplDo(name);"
+html = html + "}"
+html = html + "function loadTplDo(name) {"
 html = html + "  document.getElementById('status').textContent = '加载模板中: ' + name;"
 html = html + "  var msg = 'TPL' + String.fromCharCode(10) + name;"
 html = html + "  window.ipc.postMessage(msg);"
@@ -3075,7 +3362,9 @@ html = html + "  sshCfgSelect(sshCfgCurIdx);"
 html = html + "}"
 html = html + "function sshCfgDelete() {"
 html = html + "  if (sshCfgCurIdx < 0) return;"
-html = html + "  if (!confirm('删除服务器配置 \\'' + sshCfgServersCache[sshCfgCurIdx].name + '\\'?')) return;"
+html = html + "  uiConfirm(\"删除服务器配置 '\" + sshCfgServersCache[sshCfgCurIdx].name + \"'?\", function() { sshCfgDeleteDo(); });"
+html = html + "}"
+html = html + "function sshCfgDeleteDo() {"
 html = html + "  var removed = sshCfgServersCache.splice(sshCfgCurIdx, 1)[0];"
 html = html + "  if (removed && removed.name === sshCfgActiveCache) { sshCfgActiveCache = ''; __sshActiveName = ''; }"
 html = html + "  sshCfgCurIdx = -1;"
@@ -3097,7 +3386,7 @@ html = html + "  sshSend('SSHCFG_SAVE', data);"
 html = html + "}"
 html = html + "var __sshTestPendingName = '';"
 html = html + "function sshCfgSaveResult(ok, msg) {"
-html = html + "  if (!ok) { alert('保存失败: ' + msg); return; }"
+html = html + "  if (!ok) { uiAlert('保存失败: ' + msg); return; }"
 html = html + "  // 如果有待测试的服务器，触发测试\n"
 html = html + "  if (__sshTestPendingName) {"
 html = html + "    var name = __sshTestPendingName; __sshTestPendingName = '';"
@@ -3155,7 +3444,7 @@ html = html + "}"
 html = html + "// 无激活服务器时的友好提示\n"
 html = html + "function sshNoActiveServer(op) {"
 html = html + "  if (op === 'LIST') { var el = document.getElementById('sshBrowserList'); if (el) el.innerHTML = '<div class=\\'ssh-empty\\'>请先在\"服务器配置\"中激活一个服务器</div>'; }"
-html = html + "  alert('请先在\"服务器配置\"中激活一个服务器');"
+html = html + "  uiAlert('请先在\"服务器配置\"中激活一个服务器');"
 html = html + "}"
 html = html + "// ---- SSH 文件浏览器 ----\n"
 html = html + "function doSshBrowse() {"
@@ -3297,17 +3586,19 @@ html = html + "  addItem(isDir ? '进入目录' : '打开文件', function() {"
 html = html + "    if (isDir) sshBrowserRequestList(full); else sshBrowserOpenFile(full, name);"
 html = html + "  });"
 html = html + "  addItem('重命名', function() {"
-html = html + "    var newName = prompt('重命名为:', name);"
-html = html + "    if (newName && newName !== name) {"
-html = html + "      var newFull = sshEncodePath(__sshBrowserState.cwd.replace(/\\/$/, ''), newName);"
-html = html + "      sshSend('SSHOP', 'RENAME' + String.fromCharCode(10) + full + String.fromCharCode(10) + newFull);"
-html = html + "      __sshBrowserState.renameFromRefresh = true;"
-html = html + "    }"
+html = html + "    uiPrompt('重命名为:', name, function(newName) {"
+html = html + "      if (newName && newName !== name) {"
+html = html + "        var newFull = sshEncodePath(__sshBrowserState.cwd.replace(/\\/$/, ''), newName);"
+html = html + "        sshSend('SSHOP', 'RENAME' + String.fromCharCode(10) + full + String.fromCharCode(10) + newFull);"
+html = html + "        __sshBrowserState.renameFromRefresh = true;"
+html = html + "      }"
+html = html + "    });"
 html = html + "  });"
 html = html + "  addItem('删除', function() {"
-html = html + "    if (!confirm('删除 \\'' + name + '\\'?')) return;"
-html = html + "    sshSend('SSHOP', 'DELETE' + String.fromCharCode(10) + full);"
-html = html + "    __sshBrowserState.deleteFromRefresh = true;"
+html = html + "    uiConfirm(\"删除 '\" + name + \"'?\", function() {"
+html = html + "      sshSend('SSHOP', 'DELETE' + String.fromCharCode(10) + full);"
+html = html + "      __sshBrowserState.deleteFromRefresh = true;"
+html = html + "    });"
 html = html + "  }, '#f44747');"
 html = html + "  document.body.appendChild(m);"
 html = html + "  // 点击其他地方关闭\n"
@@ -3318,7 +3609,10 @@ html = html + "  }, 50);"
 html = html + "}"
 html = html + "// 打开远程文件到编辑器（发 SSHOP\\nOPEN，异步回调 sshOpenResult）\n"
 html = html + "function sshBrowserOpenFile(fullPath, name) {"
-html = html + "  if (isDirty && !confirm('当前编辑器内容未保存，是否覆盖？')) return;"
+html = html + "  if (isDirty) { uiConfirm('当前编辑器内容未保存，是否覆盖？', function() { sshBrowserOpenFileDo(fullPath, name); }); return; }"
+html = html + "  sshBrowserOpenFileDo(fullPath, name);"
+html = html + "}"
+html = html + "function sshBrowserOpenFileDo(fullPath, name) {"
 html = html + "  sshSend('SSHOP', 'OPEN' + String.fromCharCode(10) + fullPath);"
 html = html + "  __sshBrowserState.openingPath = fullPath;"
 html = html + "  __sshBrowserState.openingName = name;"
@@ -3383,19 +3677,21 @@ html = html + "function sshBrowserRefresh() {"
 html = html + "  sshBrowserRequestList(__sshBrowserState.cwd || '/');"
 html = html + "}"
 html = html + "function sshBrowserNewFile() {"
-html = html + "  var name = prompt('新建文件名:');"
-html = html + "  if (!name) return;"
-html = html + "  var full = sshEncodePath(__sshBrowserState.cwd.replace(/\\/$/, ''), name);"
-html = html + "  // 创建空文件：调 SSHOP SAVE with empty content\n"
-html = html + "  __sshNewFilePendingPath = full;"
-html = html + "  sshSend('SSHOP', 'SAVE' + String.fromCharCode(10) + full + String.fromCharCode(10) + '');"
+html = html + "  uiPrompt('新建文件名:', '', function(name) {"
+html = html + "    if (!name) return;"
+html = html + "    var full = sshEncodePath(__sshBrowserState.cwd.replace(/\\/$/, ''), name);"
+html = html + "    // 创建空文件：调 SSHOP SAVE with empty content\n"
+html = html + "    __sshNewFilePendingPath = full;"
+html = html + "    sshSend('SSHOP', 'SAVE' + String.fromCharCode(10) + full + String.fromCharCode(10) + '');"
+html = html + "  });"
 html = html + "}"
 html = html + "function sshBrowserNewDir() {"
-html = html + "  var name = prompt('新建目录名:');"
-html = html + "  if (!name) return;"
-html = html + "  var full = sshEncodePath(__sshBrowserState.cwd.replace(/\\/$/, ''), name);"
-html = html + "  sshSend('SSHOP', 'MKDIR' + String.fromCharCode(10) + full);"
-html = html + "  __sshBrowserState.mkdirFromRefresh = true;"
+html = html + "  uiPrompt('新建目录名:', '', function(name) {"
+html = html + "    if (!name) return;"
+html = html + "    var full = sshEncodePath(__sshBrowserState.cwd.replace(/\\/$/, ''), name);"
+html = html + "    sshSend('SSHOP', 'MKDIR' + String.fromCharCode(10) + full);"
+html = html + "    __sshBrowserState.mkdirFromRefresh = true;"
+html = html + "  });"
 html = html + "}"
 html = html + "// SAVE / MKDIR / DELETE / RENAME 结果回调\n"
 html = html + "function sshSaveResult(resultJson, isError, path) {"
@@ -3433,7 +3729,7 @@ html = html + "// ---- 保存当前编辑器内容到远程 ----\n"
 html = html + "// doSshSaveCurrent：保存到当前已打开的远程路径（isRemoteFile=true 时）\n"
 html = html + "function doSshSaveCurrent() {"
 html = html + "  if (!isRemoteFile || !remotePathCurrent) {"
-html = html + "    alert('当前不是远程文件，请使用\"另存到远程\"');"
+html = html + "    uiAlert('当前不是远程文件，请使用\"另存到远程\"');"
 html = html + "    return;"
 html = html + "  }"
 html = html + "  __sshNewFilePendingPath = null;  // 防止触发新建文件回调\n"
@@ -3445,18 +3741,19 @@ html = html + "}"
 html = html + "// doSshSaveAs：另存到新路径（提示用户输入）\n"
 html = html + "function doSshSaveAs() {"
 html = html + "  var srvName = sshCfgActiveCache;"
-html = html + "  if (!srvName) { alert('请先在\"服务器配置\"中激活一个服务器'); return; }"
-html = html + "  var newPath = prompt('另存到远程路径 (例如 /tmp/newfile.sf):', remotePathCurrent || '/tmp/untitled.sf');"
-html = html + "  if (!newPath) return;"
-html = html + "  __sshNewFilePendingPath = null;"
-html = html + "  var content = document.getElementById('editor').value;"
-html = html + "  if (lineEnding === 'CRLF') content = content.replace(/\\n/g, '\\r\\n');"
-html = html + "  sshSend('SSHOP', 'SAVE' + String.fromCharCode(10) + newPath + String.fromCharCode(10) + content);"
+html = html + "  if (!srvName) { uiAlert('请先在\"服务器配置\"中激活一个服务器'); return; }"
+html = html + "  uiPrompt('另存到远程路径 (例如 /tmp/newfile.sf):', remotePathCurrent || '/tmp/untitled.sf', function(newPath) {"
+html = html + "    if (!newPath) return;"
+html = html + "    __sshNewFilePendingPath = null;"
+html = html + "    var content = document.getElementById('editor').value;"
+html = html + "    if (lineEnding === 'CRLF') content = content.replace(/\\n/g, '\\r\\n');"
+html = html + "    sshSend('SSHOP', 'SAVE' + String.fromCharCode(10) + newPath + String.fromCharCode(10) + content);"
+html = html + "  });"
 html = html + "}"
 html = html + "// ---- SSH 终端（xterm.js）----\n"
 html = html + "function doSshTerminal() {"
 html = html + "  var srvName = __sshActiveName || sshCfgActiveCache;"
-html = html + "  if (!srvName) { alert('请先在\"服务器配置\"中激活一个服务器，或在文件浏览器顶部的下拉中切换'); return; }"
+html = html + "  if (!srvName) { uiAlert('请先在\"服务器配置\"中激活一个服务器，或在文件浏览器顶部的下拉中切换'); return; }"
 html = html + "  __sshTermState.serverName = srvName;"
 html = html + "  __sshTermState.closed = false;"
 html = html + "  // 准备终端弹窗骨架\n"
@@ -3596,6 +3893,64 @@ html = html + "  __sshOrigCloseDialog();"
 html = html + "};"
 
 // 初始化
+html = html + "// ==================== 自绘对话框（全面替代原生 alert/confirm/prompt）====================\n"
+html = html + "// uiDialog(msg, opts)：opts={title, okText, cancelText, input, defaultValue, onOk, onCancel}\n"
+html = html + "// 暗色主题；textContent 防注入；Enter=确定/Esc=取消/点遮罩=取消；input=true 时带文本框（uiPrompt 用）\n"
+html = html + "function uiDialog(msg, opts) {"
+html = html + "  opts = opts || {};"
+html = html + "  var overlay = document.createElement('div');"
+html = html + "  overlay.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.6);z-index:9000;display:flex;align-items:center;justify-content:center;';"
+html = html + "  var dlg = document.createElement('div');"
+html = html + "  dlg.style.cssText = 'background:#252526;color:#d4d4d4;border:1px solid #505050;border-radius:8px;padding:22px 26px;min-width:340px;max-width:520px;box-shadow:0 8px 32px rgba(0,0,0,0.5);font-size:13px;line-height:1.7;';"
+html = html + "  if (opts.title) { var h = document.createElement('div'); h.style.cssText = 'font-size:15px;font-weight:bold;color:#4ec9b0;margin-bottom:10px;'; h.textContent = opts.title; dlg.appendChild(h); }"
+html = html + "  var body = document.createElement('div');"
+html = html + "  body.style.cssText = 'white-space:pre-wrap;word-break:break-all;';"
+html = html + "  body.textContent = msg;"
+html = html + "  dlg.appendChild(body);"
+html = html + "  var inputEl = null;"
+html = html + "  if (opts.input) {"
+html = html + "    inputEl = document.createElement('input');"
+html = html + "    inputEl.type = 'text';"
+html = html + "    inputEl.value = opts.defaultValue || '';"
+html = html + "    inputEl.style.cssText = 'width:100%;box-sizing:border-box;margin-top:12px;padding:6px 8px;background:#1e1e1e;color:#d4d4d4;border:1px solid #505050;border-radius:4px;font-family:Consolas,monospace;font-size:13px;';"
+html = html + "    dlg.appendChild(inputEl);"
+html = html + "  }"
+html = html + "  var done = false;"
+html = html + "  function finish(ok) {"
+html = html + "    if (done) return;"
+html = html + "    done = true;"
+html = html + "    document.body.removeChild(overlay);"
+html = html + "    document.removeEventListener('keydown', keyHandler, true);"
+html = html + "    if (ok) { if (opts.onOk) opts.onOk(opts.input ? inputEl.value : undefined); } else { if (opts.onCancel) opts.onCancel(); }"
+html = html + "  }"
+html = html + "  function keyHandler(e) {"
+html = html + "    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }"
+html = html + "    else if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); e.stopPropagation(); finish(true); }"
+html = html + "  }"
+html = html + "  var btnRow = document.createElement('div');"
+html = html + "  btnRow.style.cssText = 'text-align:right;margin-top:18px;';"
+html = html + "  if (opts.cancelText) {"
+html = html + "    var bc = document.createElement('button');"
+html = html + "    bc.textContent = opts.cancelText;"
+html = html + "    bc.style.cssText = 'padding:6px 18px;background:#3a3d41;color:#d4d4d4;border:1px solid #505050;border-radius:4px;cursor:pointer;margin-right:10px;font-size:13px;';"
+html = html + "    bc.onclick = function() { finish(false); };"
+html = html + "    btnRow.appendChild(bc);"
+html = html + "  }"
+html = html + "  var bo = document.createElement('button');"
+html = html + "  bo.textContent = opts.okText || '确定';"
+html = html + "  bo.style.cssText = 'padding:6px 18px;background:#0e639c;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:13px;';"
+html = html + "  bo.onclick = function() { finish(true); };"
+html = html + "  btnRow.appendChild(bo);"
+html = html + "  dlg.appendChild(btnRow);"
+html = html + "  overlay.appendChild(dlg);"
+html = html + "  overlay.onclick = function(e) { if (e.target === overlay) finish(false); };"
+html = html + "  document.body.appendChild(overlay);"
+html = html + "  document.addEventListener('keydown', keyHandler, true);"
+html = html + "  if (inputEl) { inputEl.focus(); inputEl.select(); } else { bo.focus(); }"
+html = html + "}"
+html = html + "function uiConfirm(msg, onOk, onCancel) { uiDialog(msg, {okText: '确定', cancelText: '取消', onOk: onOk, onCancel: onCancel}); }"
+html = html + "function uiAlert(msg, onOk) { uiDialog(msg, {okText: '确定', onOk: onOk}); }"
+html = html + "function uiPrompt(msg, defaultValue, onOk) { uiDialog(msg, {input: true, defaultValue: defaultValue, okText: '确定', cancelText: '取消', onOk: onOk}); }"
 html = html + "window.onload = function() {"
 html = html + "  toggleWrap(); toggleWrap();"
 html = html + "  onEdit();"
@@ -3616,6 +3971,9 @@ html = html + "  var show = p.style.display !== 'flex';"
 html = html + "  p.style.display = show ? 'flex' : 'none';"
 html = html + "  if (show) aiPushCtx();"
 html = html + "  if (show) { try { window.ipc.postMessage('AICFG'); } catch (e) {} }"
+html = html + "  // 打开面板时恢复上次会话历史（仅当前会话为空时，避免覆盖进行中的对话）\n"
+
+html = html + "  if (show && aiHistory.length === 0) { try { window.ipc.postMessage('AIHIST_GET'); } catch (e) {} }"
 html = html + "}"
 html = html + "function aiOpenCfg() {"
 html = html + "  document.getElementById('aiCfgOverlay').style.display = 'flex';"
@@ -3632,7 +3990,7 @@ html = html + "  el.textContent = msg;"
 html = html + "  el.className = 'ai-cfg-status' + (cls ? ' ' + cls : '');"
 html = html + "}"
 html = html + "function aiCfgRender(cfgJson, activeName, noConfirm) {"
-html = html + "  document.getElementById('aiCfgOverlay').style.display = 'flex';"
+html = html + "  // 只填充数据，不强制打开设置覆盖层（开/关由 aiOpenCfg 控制；点 AI 面板不应弹设置）\n"
 html = html + "  document.getElementById('aiCfgDanger').checked = !!noConfirm;"
 html = html + "  try { aiCfgs = JSON.parse(cfgJson); } catch (e) { aiCfgs = []; }"
 html = html + "  aiCfgActiveName = activeName || '';"
@@ -3672,9 +4030,10 @@ html = html + "  aiCfgStatus('已新增，填写后点保存');"
 html = html + "}"
 html = html + "function aiCfgDel() {"
 html = html + "  if (aiCfgEditIdx < 0 || aiCfgEditIdx >= aiCfgs.length) return;"
-html = html + "  if (!confirm('确定删除配置「' + aiCfgs[aiCfgEditIdx].name + '」？')) return;"
-html = html + "  aiCfgs.splice(aiCfgEditIdx, 1);"
-html = html + "  if (aiCfgs.length) { aiCfgLoadForm(Math.min(aiCfgEditIdx, aiCfgs.length - 1)); } else { aiCfgEditIdx = -1; aiCfgStatus('已删除；全部为空时可关闭对话框'); }"
+html = html + "  uiConfirm('确定删除配置「' + aiCfgs[aiCfgEditIdx].name + '」？', function() {"
+html = html + "    aiCfgs.splice(aiCfgEditIdx, 1);"
+html = html + "    if (aiCfgs.length) { aiCfgLoadForm(Math.min(aiCfgEditIdx, aiCfgs.length - 1)); } else { aiCfgEditIdx = -1; aiCfgStatus('已删除；全部为空时可关闭对话框'); }"
+html = html + "  });"
 html = html + "}"
 html = html + "function aiCfgCollect() {"
 html = html + "  var name = document.getElementById('aiCfgName').value.trim();"
@@ -3717,9 +4076,46 @@ html = html + "  aiCfgStatus('✓ 配置已保存', 'ok');"
 html = html + "  try { window.ipc.postMessage('AICFG'); } catch (e) {}"
 html = html + "}"
 html = html + "function aiConfirmAsk(id, msg) {"
-html = html + "  var ok = false;"
-html = html + "  try { ok = window.confirm(msg); } catch (e) { ok = false; }"
-html = html + "  try { window.ipc.postMessage('AI_CONFIRM_RESULT' + String.fromCharCode(10) + id + String.fromCharCode(10) + (ok ? 'yes' : 'no')); } catch (e) {}"
+html = html + "  // 危险操作确认卡片：内联在对话面板里（不再弹居中框），三个选项：拒绝/允许/全部允许\n"
+html = html + "  var box = document.getElementById('aiMsgs');"
+html = html + "  if (!box) return;"
+html = html + "  var d = document.createElement('div');"
+html = html + "  d.className = 'ai-m bot';"
+html = html + "  d.id = 'aiConfirm_' + id;"
+html = html + "  var body = document.createElement('div');"
+html = html + "  body.style.cssText = 'white-space:pre-wrap;color:#e2c08d;background:#292415;border:1px solid #6b5b2a;border-radius:6px;padding:8px 10px;margin-bottom:8px;';"
+html = html + "  body.textContent = msg;"
+html = html + "  d.appendChild(body);"
+html = html + "  var row = document.createElement('div');"
+html = html + "  row.style.cssText = 'display:flex;gap:8px;';"
+html = html + "  function answer(ans, label) {"
+html = html + "    row.style.display = 'none';"
+html = html + "    var st = document.createElement('div');"
+html = html + "    st.style.cssText = 'color:#808080;font-size:12px;';"
+html = html + "    st.textContent = label;"
+html = html + "    d.appendChild(st);"
+html = html + "    box.scrollTop = box.scrollHeight;"
+html = html + "    try { window.ipc.postMessage('AI_CONFIRM_RESULT' + String.fromCharCode(10) + id + String.fromCharCode(10) + ans); } catch (e) {}"
+html = html + "  }"
+html = html + "  var bNo = document.createElement('button');"
+html = html + "  bNo.textContent = '拒绝';"
+html = html + "  bNo.style.cssText = 'padding:5px 16px;background:#3a3d41;color:#d4d4d4;border:1px solid #505050;border-radius:4px;cursor:pointer;font-size:13px;';"
+html = html + "  bNo.onclick = function() { answer('no', '❌ 已拒绝'); };"
+html = html + "  var bYes = document.createElement('button');"
+html = html + "  bYes.textContent = '允许';"
+html = html + "  bYes.style.cssText = 'padding:5px 16px;background:#0e639c;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:13px;';"
+html = html + "  bYes.onclick = function() { answer('yes', '✅ 已允许本条'); };"
+html = html + "  var bAll = document.createElement('button');"
+html = html + "  bAll.textContent = '全部允许';"
+html = html + "  bAll.title = '本会话后续危险请求自动放行（新对话重置）';"
+html = html + "  bAll.style.cssText = 'padding:5px 16px;background:#268a6d;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:13px;';"
+html = html + "  bAll.onclick = function() { answer('all', '✅ 已全部允许（本会话后续请求自动放行）'); };"
+html = html + "  row.appendChild(bNo);"
+html = html + "  row.appendChild(bYes);"
+html = html + "  row.appendChild(bAll);"
+html = html + "  d.appendChild(row);"
+html = html + "  box.appendChild(d);"
+html = html + "  box.scrollTop = box.scrollHeight;"
 html = html + "}"
 html = html + "function aiSend() {"
 html = html + "  var btn = document.getElementById('aiSend');"
@@ -3770,6 +4166,21 @@ html = html + "  if (!el) return;"
 html = html + "  var i = text.indexOf('|');"
 html = html + "  var type = text.substring(0, i);"
 html = html + "  var payload = text.substring(i + 1);"
+html = html + "  if (type === 'reasoning') {"
+html = html + "    // 思考过程实时显示：独立常驻灰块（不随正文到达被清空），插入在流式气泡之前\n"
+html = html + "    var boxR = document.getElementById('aiMsgs');"
+html = html + "    var live = document.getElementById('aiReasonLive');"
+html = html + "    if (!live) {"
+html = html + "      live = document.createElement('div');"
+html = html + "      live.id = 'aiReasonLive';"
+html = html + "      live.style.cssText = 'color:#8b929e;font-size:12px;line-height:1.6;text-align:left;white-space:pre-wrap;max-height:180px;overflow:auto;border-left:2px solid #3c3c3c;padding:4px 8px;margin-bottom:6px;';"
+html = html + "      live.textContent = '🤔 ';"
+html = html + "      if (el) { boxR.insertBefore(live, el); } else { boxR.appendChild(live); }"
+html = html + "    }"
+html = html + "    live.textContent = '🤔 ' + payload;"
+html = html + "    live.scrollTop = live.scrollHeight;"
+html = html + "    return;"
+html = html + "  }"
 html = html + "  if (type === 'delta') {"
 html = html + "    if (el.dataset.deltaMode !== '1') { el.className = 'ai-m bot'; el.dataset.deltaMode = '1'; el.innerHTML = ''; }"
 html = html + "    aiRenderContent(el, payload);"
@@ -3801,6 +4212,12 @@ html = html + "  var start = Math.max(0, n - 10);"
 html = html + "  for (var i = start; i < n; i++) {"
 html = html + "    var d = document.createElement('div');"
 html = html + "    d.className = 'ai-m ' + (aiHistory[i].role === 'user' ? 'user' : 'bot');"
+html = html + "    if (aiHistory[i].reasoning_content) {"
+html = html + "      var th = document.createElement('div');"
+html = html + "      th.style.cssText = 'color:#8b929e;font-size:12px;line-height:1.6;text-align:left;white-space:pre-wrap;max-height:120px;overflow:auto;border-left:2px solid #3c3c3c;padding-left:8px;margin-bottom:6px;';"
+html = html + "      th.textContent = '🤔 ' + aiHistory[i].reasoning_content;"
+html = html + "      d.appendChild(th);"
+html = html + "    }"
 html = html + "    aiRenderContent(d, aiHistory[i].content);"
 html = html + "    box.appendChild(d);"
 html = html + "  }"
@@ -3811,11 +4228,12 @@ html = html + "function aiHistSave() {"
 html = html + "  try { window.ipc.postMessage('AIHIST_SAVE' + String.fromCharCode(10) + JSON.stringify(aiHistory)); } catch (e) {}"
 html = html + "}"
 html = html + "function aiHistClear() {"
-html = html + "  if (!confirm('确定清空对话历史？')) return;"
-html = html + "  aiHistory = [];"
-html = html + "  var box = document.getElementById('aiMsgs');"
-html = html + "  box.innerHTML = '<div class=\"ai-m bot ai-empty\">对话已清空。</div>';"
-html = html + "  aiHistSave();"
+html = html + "  uiConfirm('确定清空对话历史？', function() {"
+html = html + "    aiHistory = [];"
+html = html + "    var box = document.getElementById('aiMsgs');"
+html = html + "    box.innerHTML = '<div class=\"ai-m bot ai-empty\">对话已清空。</div>';"
+html = html + "    aiHistSave();"
+html = html + "  });"
 html = html + "}"
 
 html = html + "function aiPushCtx() {"
@@ -3832,13 +4250,22 @@ html = html + "  setDirty(true);"
 html = html + "  setStatus('AI 已更新编辑器代码');"
 html = html + "}"
 
-html = html + "function aiChatDone(content) {"
-html = html + "  aiHistory.push({role: 'assistant', content: content});"
+html = html + "function aiChatDone(content, reasoning) {"
+html = html + "  var rl = document.getElementById('aiReasonLive');"
+html = html + "  if (rl) rl.remove();"
+html = html + "  var entry = {role: 'assistant', content: content, reasoning_content: reasoning || ''};"
+html = html + "  aiHistory.push(entry);"
 html = html + "  var box = document.getElementById('aiMsgs');"
 html = html + "  var pend = document.getElementById('aiPending');"
 html = html + "  if (pend) pend.remove();"
 html = html + "  var d = document.createElement('div');"
 html = html + "  d.className = 'ai-m bot';"
+html = html + "  if (reasoning) {"
+html = html + "    var th = document.createElement('div');"
+html = html + "    th.style.cssText = 'color:#8b929e;font-size:12px;line-height:1.6;text-align:left;white-space:pre-wrap;max-height:150px;overflow:auto;border-left:2px solid #3c3c3c;padding-left:8px;margin-bottom:6px;';"
+html = html + "    th.textContent = '🤔 ' + reasoning;"
+html = html + "    d.appendChild(th);"
+html = html + "  }"
 html = html + "  aiRenderContent(d, content);"
 html = html + "  box.appendChild(d);"
 html = html + "  box.scrollTop = box.scrollHeight;"
@@ -3848,6 +4275,8 @@ html = html + "  btn.textContent = '发送';"
 html = html + "  aiHistSave();"
 html = html + "}"
 html = html + "function aiChatError(msg) {"
+html = html + "  var rl = document.getElementById('aiReasonLive');"
+html = html + "  if (rl) rl.remove();"
 html = html + "  var btn = document.getElementById('aiSend');"
 html = html + "  btn.dataset.mode = 'idle';"
 html = html + "  btn.textContent = '发送';"
@@ -3872,7 +4301,11 @@ html = html + "  for (var i = 0; i < parts.length; i++) {"
 html = html + "    if (i % 2 === 0) {"
 html = html + "      if (!parts[i].trim()) continue;"
 html = html + "      var d = document.createElement('div');"
-html = html + "      d.innerHTML = escHtml(parts[i]).replace(/\\n/g, '<br>');"
+html = html + "      var hT = escHtml(parts[i]).replace(/\\n/g, '<br>');"
+html = html + "      // 内联思考折叠：MiniMax/Qwen 等把 <think>…</think> 内联在正文（xxmodels 经验），\n"
+html = html + "      // 展示层转成灰色块；历史里的原文保持原样（部分上游要求回传）\n"
+html = html + "      hT = hT.replace(/&lt;think&gt;/g, '<div style=\"color:#808080;font-size:12px;background:#161616;border-left:3px solid #3c3c3c;padding:4px 8px;margin:4px 0;border-radius:3px;\">🤔 ').replace(/&lt;\\/think&gt;/g, '</div>');"
+html = html + "      d.innerHTML = hT;"
 html = html + "      el.appendChild(d);"
 html = html + "    } else {"
 html = html + "      var code = parts[i];"
@@ -3907,7 +4340,11 @@ html = html + "  document.getElementById('status').textContent = '运行 AI 生�
 html = html + "  try { window.ipc.postMessage('RUN' + String.fromCharCode(10) + code); } catch (e) { setStatus('发送失败: ' + e.message); }"
 html = html + "}"
 html = html + "document.getElementById('aiInput').addEventListener('keydown', function (e) {"
-html = html + "  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); aiSend(); }"
+html = html + "  if (e.key !== 'Enter') return;"
+html = html + "  if (e.shiftKey) return;"
+html = html + "  if (e.isComposing || e.keyCode === 229) return;"
+html = html + "  e.preventDefault();"
+html = html + "  aiSend();"
 html = html + "});"
 html = html + "</script>"
 // 调试模式：在主 JS 之后注入回调包装。
@@ -3923,23 +4360,18 @@ html = html + "</script>"
 html = html + "</html>"
 
 // ---- 创建窗口 ----
-// --dump-html：把生成的界面 HTML 写到 temp/sf_editor_dump.html 后退出（测试钩子，
-// 供浏览器自动化加载验证前端逻辑，无需真开 GUI 窗口）
-var dumpHtmlG = false
-for var iG = 0; iG < len(argsG); iG = iG + 1 {
-    if argsG[iG] == "--dump-html" { dumpHtmlG = true }
-}
-if dumpHtmlG {
-    ensureTempDir()
-    writeFile("temp/sf_editor_dump.html", html)
-    pln("界面 HTML 已写入 temp/sf_editor_dump.html (" + toStr(len(html)) + " 字符)")
-    exit(0)
-}
 // --ai-selftest=<mockBaseURL>：AI 核心链路自测（工具循环直连 mock LLM，不开窗口）
 var selfTestUrlG = ""
 for var iG = 0; iG < len(argsG); iG = iG + 1 {
     if strStartsWith(argsG[iG], "--ai-selftest=") {
         selfTestUrlG = strSub(argsG[iG], 14)
+    }
+}
+// --ai-selftest2=<mockBaseURL>：第二个 failover 候选（配合自测验证供应商切换链路）
+var selfTestUrl2G = ""
+for var iG = 0; iG < len(argsG); iG = iG + 1 {
+    if strStartsWith(argsG[iG], "--ai-selftest2=") {
+        selfTestUrl2G = strSub(argsG[iG], 15)
     }
 }
 if selfTestUrlG != "" {
@@ -3961,7 +4393,7 @@ var win = guiNewWindow("--title=Sflang代码编辑器（V" + getVersion() + "）
 win = guiSetHtml(win, html)
 win = guiSetHandler(win, onMessage)
 
-// 如果有命令行参数指定的文件，加载它
+// 如果有命令行参数指定的文件：存在则加载；不存在则弹窗询问是否新建（绝不静默跳过）
 if initFile != "" && fileExists(initFile) {
     var initContent = readFile(initFile)
     // 延迟执行：在 guiShow 之前无法执行 guiEval，所以通过初始 HTML 内嵌
@@ -3970,8 +4402,31 @@ if initFile != "" && fileExists(initFile) {
     html = strReplace(html, "window.onload = function() {",
         "window.onload = function() { tabNew('" + escapeJS(initFile) + "', '" + escapeJS(initFile) + "', '" + escapeJS(initContent) + "', false); document.getElementById('filename').textContent = '" + escapeJS(initFile) + "';")
     win = guiSetHtml(win, html)
+} elif initFile != "" {
+    // 预载文件不存在：控制台提示 + 编辑器内弹窗询问是否新建
+    // （此前是静默跳过，用户无从得知文件为何没被打开）。
+    // 注意：注入文本不得闭合 onload 函数——后面还跟着原有函数体
+    // （toggleWrap/onEdit/setDirty），提前闭合会让整个 onload 语法报废
+    pln("⚠️ 指定的文件不存在: " + initFile + "（当前目录: " + getCurDir() + "）")
+    var askMsg = "文件不存在：" + initFile + "\n\n是否新建该文件？（确定=以该路径新建空白缓冲，保存时写入磁盘；取消=保持未命名）"
+    html = strReplace(html, "window.onload = function() {",
+        "window.onload = function() { uiConfirm('" + escapeJS(askMsg) + "', function() { tabNew('" + escapeJS(initFile) + "', '" + escapeJS(initFile) + "', '', false); document.getElementById('filename').textContent = '" + escapeJS(initFile) + "'; setStatus('已新建(缓冲): " + escapeJS(initFile) + " —— 保存时写入磁盘'); }, function() { setStatus('已取消新建，当前为未命名缓冲区'); });")
+    win = guiSetHtml(win, html)
 }
 
+// --dump-html：导出**最终** HTML（所有 onload 注入完成之后）后退出——
+// 供 node --check 三连检查与前端自动化。此前在注入前导出，导出内容与实际渲染
+// 不一致，导致注入语法错误测不出来（2026-10-22 教训）。
+var dumpHtmlG = false
+for var iG = 0; iG < len(argsG); iG = iG + 1 {
+    if argsG[iG] == "--dump-html" { dumpHtmlG = true }
+}
+if dumpHtmlG {
+    ensureTempDir()
+    writeFile("temp/sf_editor_dump.html", html)
+    pln("界面 HTML 已写入 temp/sf_editor_dump.html (" + toStr(len(html)) + " 字符，含最终注入)")
+    exit(0)
+}
 dbg("窗口已创建，即将进入 guiShow 事件循环（关闭窗口后才会返回）")
 guiShow(win)
 dbg("事件循环结束，窗口已关闭")
