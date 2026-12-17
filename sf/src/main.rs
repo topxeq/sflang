@@ -13,6 +13,7 @@
 //   sf --build <script.sf>   编译脚本为独立可执行文件
 //   sf -h | --help | help    显示帮助
 //   sf -v | --version        显示版本
+//   sf --update              自更新到最新版本（magicdo.top，下载+sha256 校验后原地换装）
 //
 // 自包含模式：当 sf 自身尾部嵌入了脚本时，直接执行嵌入的脚本。
 //
@@ -29,6 +30,8 @@ use std::process::ExitCode;
 
 use sflang::value::Value;
 use sflang::Sflang;
+
+mod update;
 
 /// 内嵌 GUI 编辑器脚本源码（仅 Windows，经 --edit 启动）。
 ///
@@ -62,6 +65,9 @@ fn main() -> ExitCode {
 
 /// real_main 实际的入口逻辑：解析命令行，分发到 REPL / 脚本执行 / 代码执行 / 打包。
 fn real_main() -> ExitCode {
+    // 清扫上一次 --update 遗留的 <exe>.old 备份（静默、尽力而为）
+    update::cleanup_stale_backup();
+
     // 优先检测：自身是否嵌入了脚本（自包含模式）
     if let Some(script) = read_embedded_script() {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -205,6 +211,10 @@ fn real_main() -> ExitCode {
         "-v" | "--version" => {
             println!("sf {} (Sflang, Rust implementation)", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
+        }
+        "--update" => {
+            // 自更新：从 magicdo.top 拉最新版本，校验后原地换装（详见 update.rs）
+            update::run()
         }
         "--list-builtins" | "-lb" => {
             // 列出所有内置函数（按分类）
@@ -672,6 +682,7 @@ fn print_help() {
     println!("      [--output <路径>]    指定输出路径");
     println!("  sf -h | --help | help    显示此帮助");
     println!("  sf -v | --version        显示版本");
+    println!("  sf --update              自更新到最新版本（下载+sha256 校验后原地换装）");
     println!("  sf --list-builtins [分类] 列出所有内置函数（可按分类筛选）");
     println!();
     println!("预定义全局变量：");
