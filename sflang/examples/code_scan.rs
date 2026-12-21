@@ -17,7 +17,6 @@
 // 不会误报成员访问；候选名单仍建议结合源码人工复核（如宿主注入的全局）。
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use sflang::api::Sflang;
 use sflang::opcode::{as_function, Code, Opcode};
@@ -156,7 +155,8 @@ fn scan_code(code: &Code, st: &mut Scan) {
             Opcode::LeaveLoop => ip += 4,
             Opcode::Call | Opcode::CompoundIndex | Opcode::IncDecIndex | Opcode::Defer
             | Opcode::Run => ip += 2,
-            Opcode::Slice | Opcode::SpreadCall => ip += 10, // Slice 无操作数仅 1B；SpreadCall 10B
+            Opcode::Slice => ip += 1, // 无操作数
+            Opcode::SpreadCall => ip += 10,
             Opcode::PushTry => ip += 7,
             Opcode::MethodSpreadCall => ip += 12,
             _ => ip += 1,
@@ -170,8 +170,6 @@ fn scan_code(code: &Code, st: &mut Scan) {
 fn scan_constants(constants: &[Value], st: &mut Scan) {
     for c in constants {
         if let Value::Func(f) = c {
-            let func = Arc::as_ptr(f);
-            let _ = func;
             scan_code(&f.body, st);
         } else if let Value::Array(a) = c {
             // 数组常量罕见，防御性展开一层

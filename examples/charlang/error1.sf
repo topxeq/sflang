@@ -26,7 +26,6 @@ if isError(r2) {
 // 2. try/catch 捕获异常（真正的异常，如除零）
 try {
     bad := 10 / 0
-    _ = bad
 } catch (e) {
     pln("捕获异常:", e)
 }
@@ -34,7 +33,6 @@ try {
 // 3. 内置函数参数不足会抛出异常（用 try/catch 捕获）
 try {
     r3 := strReplace()
-    _ = r3
 } catch (e) {
     pln("strReplace 参数错误已捕获:", e)
 }

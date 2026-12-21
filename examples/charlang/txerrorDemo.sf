@@ -72,7 +72,6 @@ pln("=== 6. 与 try/catch 配合 ===")
 
 try {
     bad := 10 / 0
-    _ = bad
 } catch (e) {
     // catch 到的也是 Error 对象，可用 getErrStr 提取
     pln("捕获异常:", getErrStr(e))

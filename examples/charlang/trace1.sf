@@ -19,7 +19,6 @@ pln("scriptPathG:", scriptPathG)
 try {
     // 制造一个错误：array + string 不允许
     bad := [] + "abc"
-    _ = bad
 } catch (e) {
     pln("捕获到错误:", e)
 }
