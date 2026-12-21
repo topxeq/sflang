@@ -20,7 +20,7 @@ Sflang is a lightweight, fast interpreted programming language implemented in Ru
 - **Script embedding**: Usable as a Rust library or standalone CLI (`sf`)
 - **Standalone executable**: `sf --build script.sf` packs a script into a single executable
 - **Remote/cloud scripts**: `sf --remote <url>` runs a script from a URL; `sf --cloud <name>` runs it from a base URL configured in `~/.sf/cloud.cfg`
-- **Example scripts**: `sf --exam <name>` runs a public example script from the Sflang 专区 (default `https://magicdo.top/sf/exam/`, overridable via `~/.sf/exam.cfg`), e.g. `sf --exam editor.sf`
+- **Example scripts**: `sf --exam <name>` runs a public example script from the Sflang zone (docs home `https://magicdo.top/sf/`, examples at `https://magicdo.top/sf/exam/` by default, overridable via `~/.sf/exam.cfg`), e.g. `sf --exam editor.sf`
 
 ## Built-in Function Categories
 
@@ -76,7 +76,7 @@ sf --cloud basic.sf
 sf --remote https://script.example.com/basic.sf
 
 # Run a public example script from the Sflang 专区
-# (hosted at https://magicdo.top/sf/exam/, base URL overridable via ~/.sf/exam.cfg)
+# (hosted in the zone examples dir, https://magicdo.top/sf/exam/, base URL overridable via ~/.sf/exam.cfg)
 sf --exam editor.sf
 
 # REPL
