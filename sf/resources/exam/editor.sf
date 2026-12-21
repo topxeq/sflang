@@ -450,7 +450,16 @@ func aiBuiltinIndex() {
 /// aiSystemPrompt 组装系统提示：角色 + 语言参考全文（知识注入）+ 函数索引 + 工具规则。
 func aiSystemPrompt() {
     var p = "你是 Sflang 语言专家编程助手。Sflang 是轻量快速的脚本语言（Rust 字节码 VM）。始终用中文回答；所有代码放在 ```sflang 代码块中。\n\n"
-    p = p + "## Sflang 语言参考（权威资料）\n\n" + strFromBytes(base64Decode(langRefB64)) + "\n\n"
+    // 知识源混合策略：优先拉取线上最新语言指南（语义改造时更新线上文档即全量
+    // 生效，无需发版）；离线/网络失败/超时回退到编译期内嵌副本（0.3.1 语义）。
+    var langRef = ""
+    var fetched = getWeb("https://magicdo.top/sf/guide.md", "--timeout=5")
+    if !isErr(fetched) && len(string(fetched)) > 1000 {
+        langRef = string(fetched)
+    } else {
+        langRef = strFromBytes(base64Decode(langRefB64))
+    }
+    p = p + "## Sflang 语言参考（权威资料）\n\n" + langRef + "\n\n"
     p = p + "## 内置函数索引（详情用 get_builtin_doc 工具查询，勿凭记忆猜签名）\n"
     var idx = aiBuiltinIndex()
     var lastCat = ""
@@ -467,7 +476,7 @@ func aiSystemPrompt() {
     p = p + "2. 不确定内置函数签名/参数顺序时，必须先调 get_builtin_doc 查文档，禁止凭记忆猜。\n"
     p = p + "3. 不确定某能力是否有内置函数时，先用 search_builtins 按关键词搜索。\n"
     p = p + "4. 写完代码可用 run_sflang_code 实际运行验证（子进程执行，15 秒自动终止），根据输出修正后再给最终答案。\n"
-    p = p + "5. 重要——Sflang 双引号字符串中 $name 与 ${表达式} 会被插值替换：编写含 PowerShell/shell 变量（如 $m、$env:X）的命令时，必须用反引号 Raw String（`命令`）包裹，否则变量会被吃掉导致命令错误。\n"
+    p = p + "5. 重要——Sflang 双引号字符串中 $name 与 $" + "{表达式} 会被插值替换：编写含 PowerShell/shell 变量（如 $m、$env:X）的命令时，必须用反引号 Raw String（`命令`）包裹，否则变量会被吃掉导致命令错误。\n"
     p = p + "6. 最终回答给出完整可运行的代码与简要说明.\n"
     p = p + "7. 文件操作：read_file/list_dir/write_file 直接访问本地文件系统；相对路径基于编辑器工作目录（get_cwd 查看）。read_file 仅支持 UTF-8 文本，二进制文件请用 run_sflang_code 写代码处理。\n"
     p = p + "8. Windows 新版本已移除 wmic，查询系统信息用 PowerShell 的 Get-CimInstance（经 run_sflang_code 的 systemCmd 执行）。\n"
@@ -1564,6 +1573,7 @@ func onMessageImpl(msg) {
         }
         // 读取字节，检测编码
         var rawBytes = readFileBytes(path)
+        var content = ""
         var detectedEnc = "UTF-8"
         if !isUtf8(rawBytes) {
             detectedEnc = "GBK"
