@@ -22,6 +22,20 @@ fn run(src: &str) -> Result<Value, Value> {
     sf.run_string(src)
 }
 
+/// eval_top 顶层执行源码（不包函数包装），返回程序返回值。
+///
+/// 与 eval 的区别：eval 把源码包进函数（源码顶层实为函数局部作用域），
+/// 本 helper 真正以脚本顶层（全局帧）执行——作用域语义测试用。
+fn eval_top(src: &str) -> Value {
+    let mut sf = Sflang::new();
+    sf.run_string(src).expect("eval_top failed")
+}
+
+/// value_array 构造数组值（测试断言用）。
+fn value_array(items: &[Value]) -> Value {
+    Value::Array(std::sync::Arc::new(std::sync::Mutex::new(items.to_vec())))
+}
+
 // ---- 基础算术 ----
 
 #[test]
@@ -346,10 +360,11 @@ fn test_const_group_iota_bitwise() {
 
 #[test]
 fn test_iota_outside_const_group() {
-    // iota 在 const 分组外当作普通标识符（值为 undefined）
+    // iota 在 const 分组外当作普通标识符。
+    // 0.3.1 严格作用域：未声明的名字读取报错（不再是 undefined）
     let src = "var x = iota; return x";
-    let r = eval(src);
-    assert_eq!(r, Value::Undefined);
+    let r = run(src);
+    assert!(r.is_err(), "读取未声明的 iota 应报错");
 }
 
 #[test]
@@ -580,29 +595,67 @@ fn test_api_compile_error() {
 
 #[test]
 fn test_undefined_var_returns_undefined() {
-    // 读取未定义变量返回 undefined（宽容策略，对齐 Charlang），不抛错。
-    // 用 eval 包裹让顶层表达式可求值。
-    assert_eq!(eval("return undefined_var"), Value::Undefined);
-    // 显式 undefined 字面量
-    assert_eq!(eval("return undefined"), Value::Undefined);
-    // nil 作为 undefined 的兼容别名
+    // 0.3.1 严格作用域：读取未声明的名字报错（详见 test_undefined_var_read_now_errors）；
+    // undefined 字面量相关行为不变。
     assert_eq!(eval("return undefined"), Value::Undefined);
     // undefined == undefined
     assert_eq!(eval("return undefined == undefined"), Value::Bool(true));
-    assert_eq!(eval("return undefined == undefined"), Value::Bool(true));
+    // 声明过的名字读出 undefined
+    assert_eq!(eval("var declaredX; return declaredX"), Value::Undefined);
 }
 
 #[test]
 fn test_explain_undef_diagnostic() {
     // explainUndef 返回诊断字符串（AI 友好）
+    // 0.3.1 起名字不在全局帧时给出与运行期严格错误一致的诊断信息
     let r = eval("return explainUndef(\"notDefinedXyz\")");
     match r {
         Value::Str(s) => {
             assert!(s.contains("notDefinedXyz"), "msg: {}", s);
-            assert!(s.contains("isUndefined") || s.contains("default"));
+            assert!(s.contains("hasGlobal") || s.contains("var") || s.contains("global"));
         }
         _ => panic!("expected Str, got {:?}", r),
     }
+}
+
+#[test]
+fn test_explain_undef_bound_value() {
+    // 已绑定但值为 undefined 的名字：explainUndef 仍可诊断（0.3.1 主要用途）
+    // 用顶层执行：顶层 var 才落在全局帧
+    let r = eval_top("var unsetVar\nexplainUndef(\"unsetVar\")");
+    match r {
+        Value::Str(s) => {
+            assert!(s.contains("unsetVar"), "msg: {}", s);
+            assert!(s.contains("已绑定"), "msg: {}", s);
+        }
+        _ => panic!("expected Str, got {:?}", r),
+    }
+}
+
+#[test]
+fn test_has_global_probe() {
+    // hasGlobal 探测全局帧：可选全局守卫写法（0.3.1 起读取未声明名字会报错）
+    assert_eq!(eval_top("hasGlobal(\"noSuchG\")"), Value::Bool(false));
+    // 顶层 var 即全局帧变量
+    assert_eq!(eval_top("var existG = 1\nhasGlobal(\"existG\")"), Value::Bool(true));
+    // global 声明后即存在（值为 undefined 也算存在）
+    assert_eq!(eval_top("global optG\nhasGlobal(\"optG\")"), Value::Bool(true));
+    // 函数内 global 声明同样创建全局帧名字
+    assert_eq!(eval_top("func fA() { global mkG; mkG = 1 }\nfA()\nhasGlobal(\"mkG\")"), Value::Bool(true));
+    // 非字符串参数返回 false（不报错）
+    assert_eq!(eval("return hasGlobal(123)"), Value::Bool(false));
+}
+
+#[test]
+fn test_undefined_var_read_now_errors() {
+    // 0.3.1 严格作用域：读取任何作用域都不存在的名字直接报错（不再返回 undefined）
+    let r = run("var y = undefined_var");
+    assert!(r.is_err(), "读取未声明名字应报错");
+    let msg = match r { Err(e) => e.to_str(), Ok(_) => String::new() };
+    assert!(msg.contains("undefined_var"), "错误信息应含变量名: {}", msg);
+    assert!(msg.contains("hasGlobal") || msg.contains("var"), "错误信息应含修复指引: {}", msg);
+    // 全局帧"存在但值为 undefined"的名字照常可读（可选全局守卫不受影响）
+    assert_eq!(eval("global maybeG; return maybeG == undefined"), Value::Bool(true));
 }
 
 #[test]
@@ -735,6 +788,8 @@ fn test_string_index_returns_codepoint() {
     assert_eq!(eval("return charFromCode(65)"), Value::str("A"));
     assert_eq!(eval("return charFromCode(20013)"), Value::str("中"));
     assert_eq!(eval("return charFromCode(\"中\"[0])"), Value::str("中"));
+    // byte 自动提升为 int（0.3.1：期望 int 的内置函数一律接受 byte）
+    assert_eq!(eval("return charFromCode(byte(65))"), Value::str("A"));
     // codeOf 与 charFromCode 互逆
     assert_eq!(eval("return codeOf(\"A\")"), Value::Int(65));
     // 非法码点报错
@@ -4101,13 +4156,13 @@ fn test_http_getweb_maxsize_progress_saveto() {
 #[test]
 fn test_http_getweb_retry_after() {
     let port = 19021;
+    // 处理器内跨调用计数：0.3.1 作用域语义用 global 声明 + ?? 兜底
+    // （:= 在函数内声明的是局部变量，不再隐式写全局）
     start_test_server("\
         var server = httpServer(\"--port={PORT}\", \"--host=127.0.0.1\")\n\
         serverSetHandler(server, \"/throttle\", func(req, resp) {\n\
-            if isUndefined(throttleCountG) {\n\
-                throttleCountG := 0\n\
-            }\n\
-            throttleCountG := throttleCountG + 1\n\
+            global throttleCountG\n\
+            throttleCountG = (throttleCountG ?? 0) + 1\n\
             if throttleCountG < 2 {\n\
                 setRespStatus(resp, 429)\n\
                 setRespHeader(resp, \"Retry-After\", \"1\")\n\
@@ -4936,51 +4991,67 @@ fn test_help_fuzzy_match() {
 }
 
 // ---- 块级作用域 ----
+//
+// 0.3.1 起读取任何作用域都不存在的名字直接报错（严格作用域）。
+// "块内变量块外不可见"的验证方式相应改为断言读取报错。
+
+/// eval_err 执行源码并返回错误信息字符串（不出错则 panic）。
+fn eval_err(src: &str) -> String {
+    match run(src) {
+        Err(e) => e.to_str(),
+        Ok(_) => panic!("expected error, got ok: {}", src),
+    }
+}
 
 #[test]
 fn test_block_scope_if_body() {
-    // if body 内变量块外不可见
-    assert_eq!(eval(r#"
+    // if body 内变量块外不可见：读取报"未定义"
+    let msg = eval_err(r#"
         if true { var x = 10 }
-        return x
-    "#), Value::Undefined);
+        var y = x
+    "#);
+    assert!(msg.contains("'x'"), "msg: {}", msg);
 }
 
 #[test]
 fn test_block_scope_while_body() {
-    // while body 内变量块外不可见
-    assert_eq!(eval(r#"
+    // while body 内变量块外不可见：读取报"未定义"
+    let msg = eval_err(r#"
         var i = 0
-        while i < 1 { var y = 20; i++ }
-        return y
-    "#), Value::Undefined);
+        while i < 1 { var y = 20; i = i + 1 }
+        var z = y
+    "#);
+    assert!(msg.contains("'y'"), "msg: {}", msg);
 }
 
 #[test]
 fn test_block_scope_for_loop_var() {
-    // C 风格 for 的循环变量循环后不可见
-    assert_eq!(eval(r#"
-        for i := 0; i < 3; i++ {}
-        return i
-    "#), Value::Undefined);
+    // C 风格 for 的循环变量循环后不可见：读取报"未定义"
+    let msg = eval_err(r#"
+        for i := 0; i < 3; i = i + 1 {}
+        var y = i
+    "#);
+    assert!(msg.contains("'i'"), "msg: {}", msg);
 }
 
 #[test]
 fn test_block_scope_switch_case() {
-    // switch case body 内变量块外不可见
-    assert_eq!(eval(r#"
+    // switch case body 内变量块外不可见：读取报"未定义"
+    let msg = eval_err(r#"
         switch 1 { case 1 { var z = 30 } }
-        return z
-    "#), Value::Undefined);
+        var y = z
+    "#);
+    assert!(msg.contains("'z'"), "msg: {}", msg);
 }
 
 #[test]
 fn test_block_scope_bare_block() {
-    // 裸 {} 块内变量块外不可见
-    assert_eq!(eval(r#"
+    // 裸 {} 块内变量块外不可见：读取报"未定义"
+    let msg = eval_err(r#"
         { var w = 40 }
-        return w
-    "#), Value::Undefined);
+        var y = w
+    "#);
+    assert!(msg.contains("'w'"), "msg: {}", msg);
 }
 
 #[test]
@@ -5033,20 +5104,318 @@ fn test_block_scope_closure_capture() {
 
 #[test]
 fn test_block_scope_for_in_still_works() {
-    // for-in 变量循环后不可见（已有行为，回归验证）
-    assert_eq!(eval(r#"
+    // for-in 变量循环后不可见（0.3.1 起读取报"未定义"）
+    let msg = eval_err(r#"
         for v in range(3) {}
-        return v
-    "#), Value::Undefined);
+        var y = v
+    "#);
+    assert!(msg.contains("'v'"), "msg: {}", msg);
 }
 
 #[test]
 fn test_block_scope_try_catch_var() {
-    // catch 变量 catch 块外不可见（用非全局名避免与 eG 冲突）
-    assert_eq!(eval(r#"
+    // catch 变量 catch 块外不可见（用非全局名避免与 eG 冲突）：读取报"未定义"
+    let msg = eval_err(r#"
         try { throw "err" } catch (myerr) { }
-        return myerr
-    "#), Value::Undefined);
+        var y = myerr
+    "#);
+    assert!(msg.contains("'myerr'"), "msg: {}", msg);
+}
+
+// ---- 0.3.1 作用域语义（声明/赋值分离 + global 关键字 + 严格读取） ----
+
+#[test]
+fn test_redeclare_same_block_errors() {
+    // 同层重复声明（var 或 := 均算）报编译错
+    assert!(run("var xA = 1; var xA = 2").is_err(), "var 同层重复声明应报错");
+    assert!(run("var xA = 1; xA := 2").is_err(), "var 后 := 同层重复声明应报错");
+    assert!(run("xA := 1; xA := 2").is_err(), ":= 同层重复声明应报错");
+    assert!(run("func fA() { return 1 } func fA() { return 2 }").is_err(), "顶层 func 重名应报错");
+    assert!(run("func fB(pA, pA) { return pA }").is_err(), "重复参数名应报错");
+}
+
+#[test]
+fn test_shadow_outer_block_allowed() {
+    // 遮蔽外层块允许；同层重复不允许
+    assert_eq!(eval(r#"
+        var xA = 10
+        if true { var xA = 99 }
+        return xA
+    "#), Value::Int(10));
+    assert_eq!(eval(r#"
+        var rA = 0
+        if true { xA := 1; rA = xA }
+        return rA
+    "#), Value::Int(1));
+}
+
+#[test]
+fn test_assign_vs_declare_split() {
+    // `=` 赋值链上解析（含顶层全局），`:=` 当前块声明
+    // （用顶层执行：eval 会包函数，顶层 var 变函数局部，语义不同）
+    assert_eq!(eval_top(r#"
+        var countG = 0
+        func inc() { countG = countG + 1 }
+        inc(); inc(); inc()
+        countG
+    "#), Value::Int(3));
+    // 函数内 := 声明的是局部变量（每次调用独立）
+    assert_eq!(eval(r#"
+        func fA() { tmpT := 5; return tmpT }
+        return fA() + fA()
+    "#), Value::Int(10));
+    // 函数内 := 不会影响全局同名（声明局部遮蔽，全局原值不变）
+    assert_eq!(eval_top(r#"
+        var gN = 1
+        func fA() { gN := 99; return gN }
+        var r1 = fA()
+        r1 == 99 && gN == 1
+    "#), Value::Bool(true));
+}
+
+#[test]
+fn test_strict_assign_undeclared_errors() {
+    // `=` 对任何作用域都未声明的名字赋值：运行期富错误，不隐式创建全局
+    let msg = eval_err("func fA() { typoG = 1 } fA()");
+    assert!(msg.contains("typoG"), "msg: {}", msg);
+    assert!(msg.contains("未声明"), "msg: {}", msg);
+    // 复合赋值同样严格
+    let msg2 = eval_err("func fA() { missG += 1 } fA()");
+    assert!(msg2.contains("missG"), "msg: {}", msg2);
+}
+
+#[test]
+fn test_global_keyword_declare_and_assign() {
+    // global 声明 + 函数内读写全局帧（顶层执行）
+    assert_eq!(eval_top(r#"
+        func makeG() { global madeG; madeG = 42 }
+        makeG()
+        madeG
+    "#), Value::Int(42));
+    // global 已存在时幂等引用（不重置）
+    assert_eq!(eval_top(r#"
+        var keptG = 7
+        func touch() { global keptG; keptG = keptG + 1 }
+        touch(); touch()
+        keptG
+    "#), Value::Int(9));
+    // global 创建的名字初始值为 undefined
+    assert_eq!(eval_top("global freshG\nfreshG == undefined"), Value::Bool(true));
+    // 多名声明
+    assert_eq!(eval_top(r#"
+        func set2() { global aG2, bG2; aG2 = 1; bG2 = 2 }
+        set2()
+        aG2 + bG2
+    "#), Value::Int(3));
+    // 重复 global 同名幂等（不报错）
+    assert!(run("global dupG; global dupG; dupG = 1").is_ok());
+    // 函数级绑定：global 后函数内嵌套块 := 退化为全局赋值（不算重复声明）
+    assert_eq!(eval_top(r#"
+        func nestA() { global nestG2
+            if true { nestG2 := 11 }
+            return nestG2 }
+        nestA()
+    "#), Value::Int(11));
+}
+
+#[test]
+fn test_global_conflicts() {
+    // global 与局部声明冲突报编译错
+    assert!(run("func fA() { var cX = 1; global cX }").is_err(), "var 后 global 应冲突报错");
+    assert!(run("func fA() { global cX2; var cX2 = 1 }").is_err(), "global 后 var 应冲突报错");
+    assert!(run("func fB(pX) { global pX }").is_err(), "与参数同名 global 应冲突报错");
+    assert!(run("var tG = 1; global tG").is_err(), "顶层 var 后 global 应冲突报错");
+    assert!(run("global tG2; var tG2 = 1").is_err(), "顶层 global 后 var 应冲突报错");
+    // 顶层重复声明（global 之后的 var/:= 也算）
+    assert!(run("global tG3; tG3 := 1; var tG3 = 2").is_err(), "global 后顶层 var 重复声明应报错");
+}
+
+#[test]
+fn test_global_visible_across_functions() {
+    // global 创建的全局帧名字对所有函数可见（全局帧共享）；
+    // "不跨函数边界"指的是绑定本身不传播——各函数按自己的链解析
+    assert_eq!(eval_top(r#"
+        func outerA() { global sharedG2; sharedG2 = 1
+            return innerA() }
+        func innerA() { return sharedG2 }
+        outerA()
+    "#), Value::Int(1));
+    // 绑定不传播：内层函数把同名声明为局部时，不影响全局帧；
+    // 函数内 global 引用已存在的顶层 var 是主用例（幂等引用，可修改）
+    assert_eq!(eval_top(r#"
+        var shadowG2 = 1
+        func outerB() { global shadowG2; shadowG2 = 2
+            return innerB() }
+        func innerB() { var shadowG2 = 99; return shadowG2 }
+        var r1 = outerB()
+        r1 == 99 && shadowG2 == 2
+    "#), Value::Bool(true));
+}
+
+#[test]
+fn test_global_ref_read_write_block_scope() {
+    // 函数内（任意块）global 绑定后，读写都指向全局帧
+    assert_eq!(eval_top(r#"
+        var mixG2 = "outer"
+        func fA() {
+            if true { global mixG2; return mixG2 }
+            return "never" }
+        var rA = fA()
+        rA == "outer" && mixG2 == "outer"
+    "#), Value::Bool(true));
+    // 与局部声明冲突（函数级语义，任意块）：先局部后 global / 先 global 后 var 都报错
+    assert!(run("func fA() { var cN = 1; if true { global cN } }").is_err());
+    assert!(run("func fA() { if true { global cN2 }; var cN2 = 1 }").is_err());
+    // 函数内局部变量不因外层函数的 global 绑定而受影响（绑定不跨函数）
+    assert_eq!(eval_top(r#"
+        func holderA() { global bindG3; bindG3 = "fromHolder"
+            return innerC() }
+        func innerC() { var bindG3 = "local"; return bindG3 }
+        holderA()
+        bindG3
+    "#), Value::str("fromHolder"));
+}
+
+#[test]
+fn test_decl_assign_expression_position() {
+    // 表达式位置的 := 声明（当前块内声明，值为表达式结果）
+    assert_eq!(eval(r#"
+        func fA() {
+            if (vT := 6) > 5 { return vT }
+            return 0 }
+        return fA()
+    "#), Value::Int(6));
+    // 表达式位置 := 声明落在所在块（if 条件声明的名字在本层块可见——
+    // 与普通语句声明一致，非 Go 的 if 独立作用域）
+    assert_eq!(eval(r#"
+        func fA() {
+            if (vT2 := 6) > 5 { }
+            return vT2 }
+        return fA()
+    "#), Value::Int(6));
+}
+
+#[test]
+fn test_runtime_injected_global_assign() {
+    // 宿主注入/预定义的全局：读、写（=）都合法（全局帧已存在）
+    let mut sf = Sflang::new();
+    sf.set_global("hostInjectedG", Value::Int(5));
+    sf.run_string("hostInjectedG = hostInjectedG + 1").expect("host global assign");
+    assert_eq!(sf.get_global("hostInjectedG"), Some(Value::Int(6)));
+}
+
+#[test]
+fn test_forward_read_of_later_global() {
+    // 函数体引用其后才声明的顶层 var：调用时已声明则正常（运行期校验）
+    assert_eq!(eval_top(r#"
+        func later() { return laterG }
+        var laterG = 77
+        later()
+    "#), Value::Int(77));
+    // 调用时还没执行到声明 → 报错（不再静默 undefined）
+    let msg = eval_err(r#"
+        func early() { return earlyG }
+        var rT = early()
+        var earlyG = 1
+        rT
+    "#);
+    assert!(msg.contains("earlyG"), "msg: {}", msg);
+}
+
+// ---- 顶层块内的 global（盘查修复：曾经 expect panic） ----
+
+#[test]
+fn test_global_in_top_level_blocks() {
+    // 顶层 if/switch/try/for/while 块内 global 声明与赋值（无函数边界的层）
+    assert_eq!(eval_top(r#"
+        if true { global x; x := 1 }
+        x
+    "#), Value::Int(1));
+    assert_eq!(eval_top(r#"
+        if true { global x; x = 1 }
+        if true { x := 5 }
+        x
+    "#), Value::Int(5));
+    assert_eq!(eval_top(r#"
+        switch 1 { case 1 { global swG; swG = "in-switch" } }
+        swG
+    "#), Value::str("in-switch"));
+    assert_eq!(eval_top(r#"
+        try { throw "e" } catch (eT) { global tryG; tryG = "in-catch" }
+        tryG
+    "#), Value::str("in-catch"));
+    assert_eq!(eval_top(r#"
+        for i in [1] { global forG; forG = "in-forin" }
+        forG
+    "#), Value::str("in-forin"));
+    assert_eq!(eval_top(r#"
+        while true { global whileG; whileG = 1; break }
+        whileG
+    "#), Value::Int(1));
+    // GlobalRef 自增/复合赋值
+    assert_eq!(eval_top(r#"
+        global c
+        c = 0
+        c++
+        c += 10
+        c
+    "#), Value::Int(11));
+    // 顶层块内 global 与顶层 var 同层互斥（三个方向）
+    assert!(run("var y1 = 1\nif true { global y1 }").is_err());
+    assert!(run("if true { global y2 }\nvar y2 = 1").is_err());
+    assert!(run("global y3\nif true { var y3 = 1 }").is_err());
+    // 顶层块内 global 不影响函数级绑定（函数内仍需自己的 global）
+    assert_eq!(eval_top(r#"
+        if true { global blkG; blkG = 1 }
+        func f() { blkG = blkG + 1; return blkG }
+        f()
+    "#), Value::Int(2));
+}
+
+// ---- byte 类型提升与 byteArray push/pop（0.3.1） ----
+
+#[test]
+fn test_byte_promotes_to_int_in_builtins() {
+    // 期望 int 的内置函数一律接受 byte（byte→int 无损提升）
+    assert_eq!(eval("return charFromCode(byte(65))"), Value::str("A"));
+    assert_eq!(eval("return strRepeat(\"ab\", byte(3))"), Value::str("ababab"));
+    assert_eq!(eval("return abs(byte(5))"), Value::Int(5));
+    assert_eq!(eval("return range(byte(3)) == [0, 1, 2]"), Value::Bool(true));
+}
+
+#[test]
+fn test_bytearray_push_pop() {
+    // push 追加：byte 与 0-255 int 都接受
+    assert_eq!(eval(r#"
+        var ba = byteArrayFromBytes(bytes("AB"))
+        push(ba, byte(0xFF))
+        return len(ba)
+    "#), Value::Int(3));
+    assert_eq!(eval(r#"
+        var ba = byteArrayFromBytes(bytes("AB"))
+        push(ba, 200)
+        return ba[2]
+    "#), Value::Byte(200));
+    // push 返回原引用（链式）
+    assert_eq!(eval(r#"
+        var ba = byteArray(1)
+        return len(push(push(ba, 1), 2))
+    "#), Value::Int(3));
+    // pop 弹出 byte
+    assert_eq!(eval(r#"
+        var ba = byteArrayFromBytes(bytes("AB"))
+        return pop(ba)
+    "#), Value::Byte(66));
+    assert_eq!(eval("var ba = byteArrayFromBytes(bytes(\"AB\")); pop(ba); return len(ba)"), Value::Int(1));
+    // 越界/类型不符报富错误
+    let msg1 = eval_err("var ba = byteArray(1); push(ba, 256)");
+    assert!(msg1.contains("0-255"), "msg: {}", msg1);
+    let msg2 = eval_err("var ba = byteArray(1); push(ba, \"x\")");
+    assert!(msg2.contains("byte"), "msg: {}", msg2);
+    // 空 byteArray pop 报错
+    assert!(run("var ba = byteArray(0); return pop(ba)").is_err());
+    // 普通数组行为不变（回归）
+    assert_eq!(eval("var a = [1]; push(a, 2); return len(a)"), Value::Int(2));
 }
 
 // ---- JWT RS256 ----

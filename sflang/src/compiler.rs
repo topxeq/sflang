@@ -1,8 +1,19 @@
 //! compiler.rs — AST → 字节码编译器
 //!
 //! 设计要点：
-//!   - 变量四分类：local（slot 数组）/free（闭包捕获）/global（globals）/dynamic（回退）
-//!   - 函数内 var 走 OpStoreLocal，顶层 var 走 OpStoreGlobal
+//!   - 变量五分类：local（slot 数组）/free（闭包捕获）/globalRef（global 绑定）/
+//!     global（globals 回退）/dynamic（运行期校验）
+//!   - 作用域语义（0.3.1 起，对标 Go/Charlang）：
+//!       * var 与 := 都在当前块内声明新变量（脚本顶层块即全局帧）；
+//!         同层重复声明报编译错，遮蔽外层块允许
+//!       * = 与复合赋值只赋值不声明：沿 local→free 链编译期解析；落到全局帧的
+//!         名字在运行期校验存在（AssignName 严格化），绝不隐式创建
+//!       * 读取沿 local→globalRef→free→global（globals→builtins）逐层上溯，
+//!         名字任何层都不存在时运行期报富错误（不再返回 undefined）
+//!       * global x 在当前块内把名字绑定为全局帧引用（已有则幂等引用，
+//!         没有则创建），块内读写作用于全局帧；不跨函数边界
+//!   - 顶层无 scope（scopes 为空）：用 top_names/top_global_refs 两个集合
+//!     跟踪顶层已声明名字，实现顶层重复声明检查
 //!   - 闭包捕获：编译期标记 captured，运行时 OpClosure 提取到 free_vars
 //!   - 循环 break/continue 用跳转回填；若穿越 try 语句则改用 OpLeaveLoop，
 //!     由 VM 保证穿越的 finally 块仍然执行
@@ -50,6 +61,17 @@ pub struct Compiler {
     loops: Vec<LoopCtx>,
     /// scopes 作用域栈。空表示顶层（用 globals）。
     scopes: Vec<Scope>,
+    /// top_names 顶层（全局帧）已声明的名字集合。
+    ///
+    /// 顶层没有 Scope（scopes 为空时走 globals），此集合用于顶层的重复声明
+    /// 检查：var/:=/func 在顶层重复声明同名名字报编译错。函数体编译使用独立的
+    /// 子编译器（top_names 从空开始），不受顶层名字影响（遮蔽允许）。
+    top_names: std::collections::HashSet<String>,
+    /// top_global_refs 顶层已用 `global` 绑定为全局引用的名字集合。
+    ///
+    /// 顶层 `global x` 之后，顶层的 `x := v` / `var x` 视为对全局的赋值/冲突，
+    /// 而不是重复声明。
+    top_global_refs: std::collections::HashSet<String>,
     /// func_local_count 当前函数局部变量总数（用于 slot 分配，函数级唯一）。
     func_local_count: usize,
     /// open_tries 当前词法嵌套中的 try 语句层数。
@@ -83,6 +105,9 @@ struct LoopCtx {
 struct Scope {
     /// slots 名字→局部槽位索引。
     slots: std::collections::HashMap<String, usize>,
+    /// global_refs 本块内用 `global` 声明、绑定为全局帧引用的名字。
+    /// 块内对这些名字的读写都作用于全局帧（优先于同名局部槽位）。
+    global_refs: std::collections::HashSet<String>,
     /// captured 被内层函数捕获的变量名集合（仅用于调试）。
     captured: std::collections::HashSet<String>,
     /// free_vars 本函数捕获的外层变量。
@@ -108,7 +133,10 @@ enum VarKind {
     Local(usize),
     /// Free 自由变量（捕获索引）。
     Free(usize),
-    /// Global 全局变量（回退）。
+    /// GlobalRef 全局帧引用（当前块内经 `global` 声明绑定）。
+    /// 读写都作用于全局帧；名字在全局帧中必然存在（GlobalDeclare 保证）。
+    GlobalRef,
+    /// Global 全局帧候选（编译期无法证明存在，运行期严格校验）。
     Global,
 }
 
@@ -120,6 +148,8 @@ impl Compiler {
             file: file.to_string(),
             loops: Vec::new(),
             scopes: Vec::new(),
+            top_names: std::collections::HashSet::new(),
+            top_global_refs: std::collections::HashSet::new(),
             func_local_count: 0,
             open_tries: 0,
         }
@@ -225,6 +255,7 @@ impl Compiler {
     fn push_scope(&mut self, is_function: bool) {
         self.scopes.push(Scope {
             slots: std::collections::HashMap::new(),
+            global_refs: std::collections::HashSet::new(),
             captured: std::collections::HashSet::new(),
             free_vars: Vec::new(),
             is_function,
@@ -237,35 +268,51 @@ impl Compiler {
 
     /// declare_local 在当前作用域声明局部变量，返回函数级槽位索引。
     /// slot 索引相对于整个函数（非 per-scope），块作用域共享函数的 slot 空间。
-    fn declare_local(&mut self, name: &str) -> usize {
+    ///
+    /// 检查两条（0.3.1 作用域语义）：
+    ///   1. 名字在当前函数内已被 `global` 绑定（函数级语义）→ 冲突报错；
+    ///   2. 同层（当前块）内名字已声明（slot）→ 重复声明报错。
+    /// 遮蔽外层块的普通局部变量允许。
+    fn declare_local(&mut self, name: &str, line: u32) -> Result<usize, CompileError> {
         if self.scopes.is_empty() {
-            // 顶层无 scope：返回 usize::MAX 表示走 global
-            return usize::MAX;
+            // 顶层无 scope：由调用方负责顶层名字检查（top_names）
+            return Ok(usize::MAX);
         }
-        // 先检查是否已存在
-        if let Some(&slot) = self.scopes.last().unwrap().slots.get(name) {
-            return slot;
+        if self.has_global_ref_in_function(name) {
+            return Err(self.err(line, format!(
+                "'{}' 已用 global 声明为全局引用（当前层内生效），不能再声明为局部变量（如需给全局赋值请用 '=' 或 ':='）",
+                name,
+            )));
+        }
+        if self.scopes.last().unwrap().slots.contains_key(name) {
+            return Err(self.err(line, format!(
+                "'{}' 在同一块内重复声明 (可能原因：同一作用域内 var/:= 声明了两次，或函数参数与局部变量同名；如需遮蔽外层变量请确认声明的层级)",
+                name,
+            )));
         }
         // 分配新 slot（函数级唯一）
         let slot = self.func_local_count;
         self.func_local_count += 1;
         self.scopes.last_mut().unwrap().slots.insert(name.to_string(), slot);
-        slot
+        Ok(slot)
     }
 
-    /// resolve_local 在当前函数作用域内查找局部变量。
-    /// 沿当前函数的块作用域向上查找（但不超过函数边界）。
-    fn resolve_local(&self, name: &str) -> Option<usize> {
-        // 从最内层向外查找，遇到函数作用域边界停止
-        for s in self.scopes.iter().rev() {
-            if let Some(&slot) = s.slots.get(name) {
-                return Some(slot);
-            }
-            if s.is_function {
-                break;
-            }
+    /// declare_top 在顶层（全局帧）声明名字，重复声明报错。
+    /// 返回 Err 表示顶层重复声明。
+    fn declare_top(&mut self, name: &str, line: u32) -> Result<(), CompileError> {
+        if self.top_global_refs.contains(name) {
+            return Err(self.err(line, format!(
+                "'{}' 在顶层已用 global 声明为全局引用，不能再重复声明（如需赋值请用 '='）",
+                name,
+            )));
         }
-        None
+        if !self.top_names.insert(name.to_string()) {
+            return Err(self.err(line, format!(
+                "'{}' 在顶层（全局帧）重复声明 (可能原因：同一脚本内 var/:=/func 声明了两次同名名字)",
+                name,
+            )));
+        }
+        Ok(())
     }
 
     /// resolve_free 查找自由变量（捕获外层变量）。
@@ -335,13 +382,72 @@ impl Compiler {
         None
     }
 
-    fn resolve_var(&mut self, name: &str) -> VarKind {
-        if let Some(slot) = self.resolve_local(name) {
-            return VarKind::Local(slot);
+    /// resolve_in_function 在当前函数的作用域链（含嵌套块）内解析名字绑定。
+    ///
+    /// 每层先查 global_refs（本函数内任意块的 `global` 绑定，函数级生效），
+    /// 再查局部槽位。遇到函数作用域边界停止（global 声明不跨函数边界，
+    /// 对齐 Python 语义）。走完整个链都没遇到函数边界 = 当前处于顶层
+    /// （全局帧）的块中，顶层 global 绑定（top_global_refs）同样生效。
+    fn resolve_in_function(&self, name: &str) -> Option<VarKind> {
+        for s in self.scopes.iter().rev() {
+            if s.global_refs.contains(name) {
+                return Some(VarKind::GlobalRef);
+            }
+            if let Some(&slot) = s.slots.get(name) {
+                return Some(VarKind::Local(slot));
+            }
+            if s.is_function {
+                return None;
+            }
         }
+        if self.top_global_refs.contains(name) {
+            return Some(VarKind::GlobalRef);
+        }
+        None
+    }
+
+    /// has_global_ref_in_function 名字在当前函数内（任意块）是否已被
+    /// `global` 绑定。global 绑定为函数级语义（对齐 Python）：一旦声明，
+    /// 整个函数内该名字的声明/读写都受其约束。顶层块中无函数边界时
+    /// 检查顶层绑定集（top_global_refs）。
+    fn has_global_ref_in_function(&self, name: &str) -> bool {
+        for s in self.scopes.iter().rev() {
+            if s.global_refs.contains(name) {
+                return true;
+            }
+            if s.is_function {
+                return false;
+            }
+        }
+        self.top_global_refs.contains(name)
+    }
+
+    /// has_slot_in_function 名字在当前函数内（任意块）是否已有局部槽位。
+    /// 仅用于 `global` 声明的冲突检查：顶层块中无函数边界时，顶层已声明
+    /// 名字（top_names）与之同层，同样冲突。
+    fn has_slot_in_function(&self, name: &str) -> bool {
+        for s in self.scopes.iter().rev() {
+            if s.slots.contains_key(name) {
+                return true;
+            }
+            if s.is_function {
+                return false;
+            }
+        }
+        self.top_names.contains(name)
+    }
+
+    fn resolve_var(&mut self, name: &str) -> VarKind {
+        // 1) 当前函数作用域链（local slot / global 绑定）
+        if let Some(kind) = self.resolve_in_function(name) {
+            return kind;
+        }
+        // 2) 外层函数（闭包捕获，逐层上溯）
         if let Some(idx) = self.resolve_free(name) {
             return VarKind::Free(idx);
         }
+        // 3) 全局帧候选：编译期无法证明存在（宿主注入/import 合并/预定义），
+        //    由运行期 LoadName/AssignName 严格校验（不存在报错，不再宽容）。
         VarKind::Global
     }
 
@@ -349,7 +455,9 @@ impl Compiler {
         match self.resolve_var(name) {
             VarKind::Local(slot) => { self.code.emit_u16(Opcode::LoadLocal, slot as u16); }
             VarKind::Free(idx) => { self.code.emit_u16(Opcode::LoadFree, idx as u16); }
-            VarKind::Global => {
+            // globalRef 与 global 读取都走 LoadName：globalRef 的名字已由
+            // GlobalDeclare 保证存在于全局帧；global 由运行期严格校验。
+            VarKind::GlobalRef | VarKind::Global => {
                 let idx = self.code.add_name(name);
                 self.code.emit_u16(Opcode::LoadName, idx as u16);
             }
@@ -357,21 +465,69 @@ impl Compiler {
     }
 
     /// emit_store_var 处理 var 声明：函数内为 local，顶层为 global。
-    fn emit_store_var(&mut self, name: &str) {
+    ///
+    /// 名字已被 `global` 绑定（函数级）时冲突报错（var 始终声明当前块；
+    /// 想给全局赋值请用 `=` 或 `:=`）。同层重复声明报编译错（遮蔽外层块
+    /// 允许）；顶层用 top_names 检查。
+    fn emit_store_var(&mut self, name: &str, line: u32) -> Result<(), CompileError> {
         if self.scopes.is_empty() {
+            self.declare_top(name, line)?;
             let idx = self.code.add_name(name);
             self.code.emit_u16(Opcode::StoreGlobal, idx as u16);
-            return;
+            return Ok(());
         }
-        let slot = self.declare_local(name);
+        if self.has_global_ref_in_function(name) {
+            return Err(self.err(line, format!(
+                "'{}' 已用 global 声明为全局引用（当前层内生效），var 不能再声明为局部变量（给全局赋值请用 '=' 或 ':='）",
+                name,
+            )));
+        }
+        let slot = self.declare_local(name, line)?;
         self.code.emit_u16(Opcode::StoreLocal, slot as u16);
+        Ok(())
     }
 
-    /// emit_assign_var 处理赋值（不声明新变量）。
+    /// emit_decl_assign 处理短声明 `name := value`（值已在栈顶）。
+    ///
+    /// 语义：当前块内声明新变量；若名字已被 `global` 绑定为全局引用（函数级，
+    /// 含顶层绑定），则改为对全局帧赋值（StoreGlobal），不新建局部、不算重复
+    /// 声明。调用方保证栈顶为 value（语句位置直接消费；表达式位置先 Dup）。
+    fn emit_decl_assign(&mut self, name: &str, line: u32) -> Result<(), CompileError> {
+        if self.scopes.is_empty() {
+            if self.top_global_refs.contains(name) {
+                let idx = self.code.add_name(name);
+                self.code.emit_u16(Opcode::StoreGlobal, idx as u16);
+                return Ok(());
+            }
+            self.declare_top(name, line)?;
+            let idx = self.code.add_name(name);
+            self.code.emit_u16(Opcode::StoreGlobal, idx as u16);
+            return Ok(());
+        }
+        // 已被 global 绑定（本函数任意块）：:= 退化为对全局帧的赋值
+        if self.has_global_ref_in_function(name) {
+            let idx = self.code.add_name(name);
+            self.code.emit_u16(Opcode::StoreGlobal, idx as u16);
+            return Ok(());
+        }
+        let slot = self.declare_local(name, line)?;
+        self.code.emit_u16(Opcode::StoreLocal, slot as u16);
+        Ok(())
+    }
+
+    /// emit_assign_var 处理赋值（`=` / 复合赋值 / 自增自减的写回，不声明新变量）。
+    ///
+    /// GlobalRef（global 绑定）写全局帧（StoreGlobal，名字必然已存在）；
+    /// Global 回退走 AssignName，由运行期严格校验名字存在（不存在报错，
+    /// 不再隐式创建全局——0.3.1 作用域语义）。
     fn emit_assign_var(&mut self, name: &str) {
         match self.resolve_var(name) {
             VarKind::Local(slot) => { self.code.emit_u16(Opcode::StoreLocal, slot as u16); }
             VarKind::Free(idx) => { self.code.emit_u16(Opcode::StoreFree, idx as u16); }
+            VarKind::GlobalRef => {
+                let idx = self.code.add_name(name);
+                self.code.emit_u16(Opcode::StoreGlobal, idx as u16);
+            }
             VarKind::Global => {
                 let idx = self.code.add_name(name);
                 self.code.emit_u16(Opcode::AssignName, idx as u16);
@@ -394,14 +550,20 @@ impl Compiler {
                     Some(e) => self.compile_expr(e)?,
                     None => { self.code.emit(Opcode::Null); }
                 }
-                self.emit_store_var(name);
+                self.emit_store_var(name, tok.line)?;
             }
             Stmt::FuncDecl { func, tok } => {
                 self.set_line(tok.line);
                 // 先声明 name（让函数体内能引用自身实现递归）
                 // declare_local 在编译期分配 slot，运行时 Closure 后才赋值
                 // 函数体内引用 name 会走 resolve_free（捕获外层 local，运行时通过 box 共享）
-                let slot = self.declare_local(&func.name);
+                // 同层重复声明（含顶层 func 重名）报编译错（0.3.1 作用域语义）
+                let slot = if self.scopes.is_empty() {
+                    self.declare_top(&func.name, tok.line)?;
+                    usize::MAX
+                } else {
+                    self.declare_local(&func.name, tok.line)?
+                };
                 let is_global = slot == usize::MAX;
                 let f = self.compile_func_lit(func)?;
                 let idx = self.code.add_const(Value::Func(Arc::new(f)));
@@ -412,6 +574,68 @@ impl Compiler {
                     self.code.emit_u16(Opcode::StoreGlobal, name_idx as u16);
                 } else {
                     self.code.emit_u16(Opcode::StoreLocal, slot as u16);
+                }
+            }
+            Stmt::DeclAssign { name, value, tok } => {
+                self.set_line(tok.line);
+                // 短声明语句 `name := value`（当前块内声明新变量；名字已被
+                // global 绑定时退化为对全局帧的赋值，见 emit_decl_assign）
+                self.compile_expr(value)?;
+                self.emit_decl_assign(name, tok.line)?;
+            }
+            Stmt::GlobalDecl { names, tok } => {
+                self.set_line(tok.line);
+                // global 声明：每个名字做冲突检查、记录绑定、发射 GlobalDeclare。
+                // GlobalDeclare 运行期语义：全局帧已有该名字则无操作（幂等引用），
+                // 没有则创建（值为 undefined）。
+                for name in names {
+                    if self.scopes.is_empty() {
+                        // 顶层直接声明：global 是幂等引用，允许重复声明同一名字；
+                        // 但若顶层已用 var/:= 声明为变量，则视为冲突。
+                        if !self.top_global_refs.insert(name.clone()) {
+                            continue; // 幂等：重复 global 同名无操作
+                        }
+                        if self.top_names.contains(name) {
+                            return Err(self.err(tok.line, format!(
+                                "'{}' 已在顶层声明为变量，不能再 global 绑定（两者语义冲突）",
+                                name,
+                            )));
+                        }
+                    } else {
+                        // 处于块中：要么在某层函数内，要么在顶层（全局帧）的块中。
+                        match self.find_cur_function_scope() {
+                            Some(fi) => {
+                                // 函数级语义：函数内任意块已声明局部 → 冲突；
+                                // 函数内任意块已 global 绑定 → 幂等跳过。
+                                // 绑定记录在函数作用域上（块 pop 后仍对整个函数生效）。
+                                if self.scopes[fi].slots.contains_key(name) {
+                                    return Err(self.err(tok.line, format!(
+                                        "'{}' 在本函数内已声明为局部变量，不能再 global 绑定（两者语义冲突）",
+                                        name,
+                                    )));
+                                }
+                                if self.scopes[fi].global_refs.contains(name) {
+                                    continue; // 幂等：重复 global 同名无操作
+                                }
+                                self.scopes[fi].global_refs.insert(name.clone());
+                            }
+                            None => {
+                                // 顶层块中（如 if/for 块内）：与顶层 var/:=/func
+                                // 同层（全局帧），互斥规则一致；重复 global 幂等。
+                                if self.top_names.contains(name) {
+                                    return Err(self.err(tok.line, format!(
+                                        "'{}' 已在顶层声明为变量，不能再 global 绑定（两者语义冲突）",
+                                        name,
+                                    )));
+                                }
+                                if !self.top_global_refs.insert(name.clone()) {
+                                    continue; // 幂等：重复 global 同名无操作
+                                }
+                            }
+                        }
+                    }
+                    let idx = self.add_name_checked(name, tok.line)?;
+                    self.code.emit_u16(Opcode::GlobalDeclare, idx as u16);
                 }
             }
             Stmt::IfStmt { cond, then, elif_conds, elif_bodies, else_block, tok } => {
@@ -509,8 +733,8 @@ impl Compiler {
                 //   jump start
                 //   end:
                 self.push_scope(false);
-                let iter_slot = self.declare_local("__forin_iter");
-                let idx_slot = self.declare_local("__forin_idx");
+                let iter_slot = self.declare_local("__forin_iter", tok.line)?;
+                let idx_slot = self.declare_local("__forin_idx", tok.line)?;
 
                 // 先编译 iter 表达式再声明循环变量，避免 `for x in x` 中
                 // 迭代对象被刚声明的（运行时仍为 undefined 的）局部变量遮蔽。
@@ -518,9 +742,9 @@ impl Compiler {
                 // 存到 __iter
                 self.code.emit_u16(Opcode::StoreLocal, iter_slot as u16);
                 // 循环变量与下标变量的声明推迟到 iter 求值之后
-                let var_slot = self.declare_local(var);
+                let var_slot = self.declare_local(var, tok.line)?;
                 let index_slot_opt = if let Some(iv) = index_var {
-                    Some(self.declare_local(iv))
+                    Some(self.declare_local(iv, tok.line)?)
                 } else {
                     None
                 };
@@ -528,8 +752,8 @@ impl Compiler {
                 //   object → string 键数组；array → [0,1,2...]；string → [0,1,2...]
                 // 这样后续用 __keys[__idx] 取 key，再用 __iter[key] 取 value
                 // 解决了 object 不能用 int 索引的问题
-                let keys_slot = self.declare_local("__forin_keys");
-                let key_slot = self.declare_local("__forin_key");
+                let keys_slot = self.declare_local("__forin_keys", tok.line)?;
+                let key_slot = self.declare_local("__forin_key", tok.line)?;
                 let keys_name_idx = self.code.add_name("keys");
                 self.code.emit_u16(Opcode::LoadName, keys_name_idx as u16);
                 self.code.emit_u16(Opcode::LoadLocal, iter_slot as u16);
@@ -698,7 +922,7 @@ impl Compiler {
                     // 异常值已在栈顶：有变量则绑定，无变量则弹出丢弃
                     match catch_var {
                         Some(var) => {
-                            let slot = self.declare_local(var);
+                            let slot = self.declare_local(var, tok.line)?;
                             self.code.emit_u16(Opcode::StoreLocal, slot as u16);
                         }
                         None => { self.code.emit(Opcode::Pop); }
@@ -780,7 +1004,7 @@ impl Compiler {
                 //     避免污染全局命名空间。
                 let is_local_scope = !self.scopes.is_empty();
                 let sw_slot = if is_local_scope {
-                    Some(self.declare_local(&format!("__sw{}", self.func_local_count)))
+                    Some(self.declare_local(&format!("__sw{}", self.func_local_count), tok.line)?)
                 } else {
                     None
                 };
@@ -1268,6 +1492,15 @@ impl Compiler {
                 let idx = self.code.add_const(Value::Func(Arc::new(f)));
                 self.code.emit_u16(Opcode::Closure, idx as u16);
             }
+            Expr::DeclAssign { name, value, tok } => {
+                self.set_line(tok.line);
+                // 表达式位置的短声明 `name := value`（如 if (x := f()) != undefined）：
+                // 当前块内声明新变量；若名字已被 global 绑定则退化为全局赋值。
+                // 求值为被赋的值：eval value → Dup → 声明写入（pop 一份）→ 留一份作为结果。
+                self.compile_expr(value)?;
+                self.code.emit(Opcode::Dup);
+                self.emit_decl_assign(name, tok.line)?;
+            }
             Expr::Assign { target, value, tok } => {
                 self.set_line(tok.line);
                 // 编译 value，留栈（赋值表达式求值为被赋的值）
@@ -1276,6 +1509,8 @@ impl Compiler {
                 self.code.emit(Opcode::Dup);
                 match target {
                     AssignTarget::Name(name) => {
+                        // `=` 赋值（不声明）：沿链解析已有名字；落到全局帧的名字
+                        // 由运行期 AssignName 严格校验存在（不存在报错）
                         self.emit_assign_var(name);
                     }
                     AssignTarget::Index { obj, index } => {
@@ -1410,9 +1645,9 @@ impl Compiler {
 
         // 压入本函数作用域
         sub.push_scope(true);
-        // 声明参数（占用 slot 0..n-1）
+        // 声明参数（占用 slot 0..n-1）；重复参数名报编译错
         for p in &func.params {
-            sub.declare_local(p);
+            sub.declare_local(p, 0)?;
         }
         // 编译默认参数回填：对每个有默认值的参数，若调用时未传（undefined）则用默认值。
         // 编译为：LoadLocal i; JumpIfNotUndefined skip; <eval default>; StoreLocal i; skip:

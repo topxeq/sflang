@@ -151,6 +151,7 @@ impl Parser {
             TokenKind::Run => self.parse_run(),
             TokenKind::Throw => self.parse_throw(),
             TokenKind::Import => self.parse_import(),
+            TokenKind::Global => self.parse_global_decl(),
             TokenKind::LBrace => {
                 let b = self.parse_block()?;
                 Ok(Stmt::Block { tok: b.tok.clone(), stmts: b.stmts })
@@ -167,6 +168,11 @@ impl Parser {
                     TokenKind::For => self.parse_for(Some(label)),
                     _ => unreachable!(),
                 }
+            }
+            // 短声明语句 name := expr：当前块内声明新变量（等价 var name = expr）。
+            // 注意这与表达式位置的 := （Expr::DeclAssign）不同：语句位置直接按声明处理。
+            TokenKind::Ident if self.peek_at(1).kind == TokenKind::ColonAssign => {
+                self.parse_simple_stmt()
             }
             _ => {
                 let expr = self.parse_expr()?;
@@ -205,6 +211,24 @@ impl Parser {
         let value = self.parse_expr()?;
         self.consume_semicolon();
         Ok(Stmt::VarDecl { tok, name, value: Some(value) })
+    }
+
+    /// parse_global_decl 解析 `global` 声明语句：`global x` 或 `global x, y, z`。
+    ///
+    /// 语义：在当前块内把名字绑定为对全局帧变量的引用（已有则幂等引用，
+    /// 没有则创建，值为 undefined）。不支持初始化值——赋值用普通 `=`。
+    fn parse_global_decl(&mut self) -> Result<Stmt, ParseError> {
+        let tok = self.advance(); // 消费 global
+        let mut names = Vec::new();
+        loop {
+            let name = self.expect(TokenKind::Ident, "变量名 (global 声明只接受名字列表，不支持初始化值；赋值请用普通 '=')")?.value;
+            names.push(name);
+            if !self.match_token(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.consume_semicolon();
+        Ok(Stmt::GlobalDecl { tok, names })
     }
 
     /// parse_var_group 解析 var (...) / const (...) 分组声明。
@@ -489,11 +513,12 @@ impl Parser {
             TokenKind::Const => self.parse_const_decl(),
             TokenKind::Ident if self.peek_at(1).kind == TokenKind::ColonAssign => {
                 // name := expr 作为语句（for 初始化等）
+                // 短声明语句（DeclAssign）：名字已被 global 绑定时退化为全局赋值
                 let name = self.advance().value;
                 let tok = self.advance();
                 let value = self.parse_expr()?;
                 self.consume_semicolon();
-                Ok(Stmt::VarDecl { tok, name, value: Some(value) })
+                Ok(Stmt::DeclAssign { tok, name, value })
             }
             _ => {
                 let expr = self.parse_expr()?;
@@ -587,16 +612,16 @@ impl Parser {
     fn parse_expr(&mut self) -> Result<Expr, ParseError> { self.parse_assign() }
 
     fn parse_assign(&mut self) -> Result<Expr, ParseError> {
-        // 短变量声明 name := expr（对标 Go/Charlang）
+        // 短变量声明 name := expr（表达式位置，如 if (x := f()) != undefined）。
+        // 语义为"在当前块内声明新变量"（DeclAssign 节点），与普通赋值 `=` 分离。
         if let TokenKind::Ident = self.peek().kind {
             if self.peek_at(1).kind == TokenKind::ColonAssign {
                 let name = self.advance().value;
                 let tok = self.advance();  // 消费 :=
                 let value = self.parse_assign()?;
-                // 转换为 VarDecl 表达式（值留栈，类似 var x = expr 作为表达式）
-                return Ok(Expr::Assign {
+                return Ok(Expr::DeclAssign {
                     tok,
-                    target: AssignTarget::Name(name),
+                    name,
                     value: Box::new(value),
                 });
             }

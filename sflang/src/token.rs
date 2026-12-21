@@ -36,6 +36,10 @@ pub enum TokenKind {
     Run,
     Throw,
     Import,
+    /// Global 全局变量声明（`global x` 或 `global x, y`）。
+    /// 在当前块内把名字绑定为对全局帧变量的引用：全局帧已有则仅引用（幂等），
+    /// 没有则创建（值为 undefined）。不跨函数边界。
+    Global,
     Switch,
     Case,
     Default,
@@ -123,6 +127,7 @@ impl TokenKind {
                 | TokenKind::Run
                 | TokenKind::Throw
                 | TokenKind::Import
+                | TokenKind::Global
                 | TokenKind::Switch
                 | TokenKind::Case
                 | TokenKind::Default
@@ -174,6 +179,7 @@ pub fn lookup_keyword(s: &str) -> Option<TokenKind> {
         "run" => Some(TokenKind::Run),
         "throw" => Some(TokenKind::Throw),
         "import" => Some(TokenKind::Import),
+        "global" => Some(TokenKind::Global),
         "switch" => Some(TokenKind::Switch),
         "case" => Some(TokenKind::Case),
         "default" => Some(TokenKind::Default),

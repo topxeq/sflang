@@ -47,7 +47,16 @@ pub enum Expr {
     /// FuncLit 函数字面量。
     FuncLit { tok: Token, func: FuncLit },
     /// Assign 赋值表达式（求值为被赋的值）。
+    ///
+    /// 仅由 `=` 及复合赋值语义使用：沿作用域链解析已有名字赋值，
+    /// 不声明新变量。落到全局帧的名字在运行期校验存在，未声明则报错。
     Assign { tok: Token, target: AssignTarget, value: Box<Expr> },
+    /// DeclAssign 短声明表达式 `name := value`（求值为被赋的值）。
+    ///
+    /// 与 Assign 的区别：这是声明——在当前块内创建新变量（顶层块即全局帧）。
+    /// 若名字已被 `global` 绑定为全局引用，则改为对全局帧赋值（不新建局部）。
+    /// 语句位置的 `name := value` 由解析器直接转换为 VarDecl，不经过此节点。
+    DeclAssign { tok: Token, name: String, value: Box<Expr> },
     /// Ternary 三元条件表达式 `cond ? then : else_`（右结合）。
     /// 与 if/else 表达式语义等价，是语法糖；else_ 递归允许链式 `a?b:c?d:e`。
     Ternary { tok: Token, cond: Box<Expr>, then: Box<Expr>, else_: Box<Expr> },
@@ -95,6 +104,7 @@ impl Expr {
             Expr::CallExpr { tok, .. } => tok,
             Expr::FuncLit { tok, .. } => tok,
             Expr::Assign { tok, .. } => tok,
+            Expr::DeclAssign { tok, .. } => tok,
             Expr::Ternary { tok, .. } => tok,
             Expr::IncDec { tok, .. } => tok,
             Expr::CompoundAssign { tok, .. } => tok,
@@ -180,6 +190,12 @@ pub enum Stmt {
     ExprStmt { tok: Token, expr: Expr },
     /// VarDecl var 声明。
     VarDecl { tok: Token, name: String, value: Option<Expr> },
+    /// DeclAssign 短声明语句 `name := value`（语句位置）。
+    ///
+    /// 与 VarDecl 的区别：名字已被 `global` 绑定为全局引用时退化为对全局帧的
+    /// 赋值（不声明局部、不算重复声明）；VarDecl（var）则始终声明当前块，
+    /// 与 global 绑定冲突时报错。
+    DeclAssign { tok: Token, name: String, value: Expr },
     /// FuncDecl 函数声明。
     FuncDecl { tok: Token, func: FuncLit },
     /// IfStmt if/elif/else。
@@ -253,6 +269,13 @@ pub enum Stmt {
     Block { tok: Token, stmts: Vec<Stmt> },
     /// DeclGroup 声明组（var/const 分组，无独立作用域，变量在当前作用域声明）。
     DeclGroup { tok: Token, stmts: Vec<Stmt> },
+    /// GlobalDecl `global` 声明（`global x` 或 `global x, y`）。
+    ///
+    /// 在当前块内把名字绑定为对全局帧变量的引用：全局帧已有该名字则仅引用
+    /// （幂等，不重置），没有则在全局帧创建（值为 undefined）。
+    /// 声明后当前块（含嵌套块）内对该名字的读写都作用于全局帧。
+    /// 作用范围不跨函数边界（对齐 Python 的 global 语义）。
+    GlobalDecl { tok: Token, names: Vec<String> },
 }
 
 impl Stmt {
@@ -261,6 +284,7 @@ impl Stmt {
         match self {
             Stmt::ExprStmt { tok, .. } => tok,
             Stmt::VarDecl { tok, .. } => tok,
+            Stmt::DeclAssign { tok, .. } => tok,
             Stmt::FuncDecl { tok, .. } => tok,
             Stmt::IfStmt { tok, .. } => tok,
             Stmt::WhileStmt { tok, .. } => tok,
@@ -277,6 +301,7 @@ impl Stmt {
             Stmt::SwitchStmt { tok, .. } => tok,
             Stmt::Block { tok, .. } => tok,
             Stmt::DeclGroup { tok, .. } => tok,
+            Stmt::GlobalDecl { tok, .. } => tok,
         }
     }
 }

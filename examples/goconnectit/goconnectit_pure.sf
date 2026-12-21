@@ -12,17 +12,17 @@
 //   客户端：sf goconnectit_pure.sf -mode client -server your-server:8888 -local 127.0.0.1:1080 -password yourpassword -encrypt txdee
 //
 // 命名约定：主层全局变量加 G 后缀，回调内局部变量加 T 后缀，
-// 两层绝不同名（Sflang 中函数内 `x := v` 会写到同名全局）。
+// 两层绝不同名（0.3.0 作用域：函数内读写全局须 `global` 声明，见 LANGUAGE.md）。
 // ============================================================
 
 // ---------------- 配置全局变量（默认值与 goconnectit 一致） ----------------
-cfgModeG = "server"            // 运行模式：server / client
-cfgAddrG = "0.0.0.0:8888"      // 服务端监听地址
-cfgServerG = "127.0.0.1:8888"  // 客户端连接的服务器地址
-cfgLocalG = "127.0.0.1:1080"   // 客户端本地 SOCKS5 入口
-cfgPasswordG = "12345678"      // 加密密码
-cfgEncryptG = "des"            // 加密方法
-cfgVerboseG = false            // 详细日志
+var cfgModeG = "server"            // 运行模式：server / client
+var cfgAddrG = "0.0.0.0:8888"      // 服务端监听地址
+var cfgServerG = "127.0.0.1:8888"  // 客户端连接的服务器地址
+var cfgLocalG = "127.0.0.1:1080"   // 客户端本地 SOCKS5 入口
+var cfgPasswordG = "12345678"      // 加密密码
+var cfgEncryptG = "des"            // 加密方法
+var cfgVerboseG = false            // 详细日志
 
 // ---------------- 帮助、版本与日志 ----------------
 func showHelpP() {

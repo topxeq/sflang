@@ -243,18 +243,22 @@ fn bi_delete_process_var(_vm: &mut VM, args: &[Value]) -> Result<Value, Value> {
 
 static DOC_PUSH: BuiltinDoc = BuiltinDoc {
     category: "core",
-    signature: "push(arr, val) -> array",
-    summary: "向数组末尾添加元素（原地修改），返回该数组本身（同一引用，便于链式调用）。",
+    signature: "push(arr, val) -> array|byteArray",
+    summary: "向数组/byteArray 末尾添加元素（原地修改），返回该容器本身（同一引用，便于链式调用）。byteArray 的元素须为 byte 或 0-255 的 int。",
     params: &[
-        ("arr", "目标数组（原地修改）"),
-        ("val", "要添加的值"),
+        ("arr", "目标数组或 byteArray（原地修改）"),
+        ("val", "要添加的值（byteArray 时须为 byte 或 0-255 的 int）"),
     ],
-    returns: "array 添加元素后的原数组（与 arr 为同一引用，不是新数组）",
+    returns: "array/byteArray 添加元素后的原容器（与 arr 为同一引用，不是新容器）",
     examples: &[
         "var a = [1, 2]; push(a, 3)      // a 变为 [1, 2, 3]，返回值即 a",
         "push(push([1], 2), 3)           // [1, 2, 3]（链式调用）",
+        "var ba = byteArray(1); push(ba, 0xFF)  // byteArray 追加字节",
     ],
-    errors: &["第一个参数应为 array"],
+    errors: &[
+        "第一个参数应为 array 或 byteArray",
+        "byteArray 的元素须为 byte 或 0-255 的 int（越界/类型不符报错）",
+    ],
 };
 
 static DOC_SPRINTF: BuiltinDoc = BuiltinDoc {
@@ -608,15 +612,16 @@ static DOC_PLT: BuiltinDoc = BuiltinDoc {
 static DOC_POP: BuiltinDoc = BuiltinDoc {
     category: "core",
     signature: "pop(arr) -> value",
-    summary: "弹出数组末尾元素并返回（原地修改）。",
-    params: &[("arr", "目标数组（原地修改）")],
-    returns: "数组末尾元素",
+    summary: "弹出数组/byteArray 末尾元素并返回（原地修改；byteArray 返回 byte）。",
+    params: &[("arr", "目标数组或 byteArray（原地修改）")],
+    returns: "数组末尾元素（byteArray 时为 byte）",
     examples: &[
         "var a = [1, 2, 3]; var x = pop(a)  // x == 3; a 变为 [1, 2]",
+        "var ba = byteArrayFromBytes(bytes(\"AB\")); pop(ba)  // byte(66)",
     ],
     errors: &[
-        "空数组弹出返回错误",
-        "第一个参数应为 array",
+        "空数组/空 byteArray 弹出返回错误",
+        "第一个参数应为 array 或 byteArray",
     ],
 };
 
@@ -1118,12 +1123,25 @@ static DOC_UNDEF_TO_EMPTY: BuiltinDoc = BuiltinDoc {
 static DOC_EXPLAIN_UNDEF: BuiltinDoc = BuiltinDoc {
     category: "core",
     signature: "explainUndef(name) -> string",
-    summary: "返回某名字为何为 undefined 的诊断字符串（含是否预定义、相似名字提示，AI 友好）。",
+    summary: "返回某名字的诊断字符串（0.3.1 起未声明的名字读取时直接报错；本函数用于诊断已存在但值为 undefined 的名字，含相似名字提示，AI 友好）。",
     params: &[("name", "变量名字符串")],
     returns: "string 多行诊断信息",
     examples: &[
         "explainUndef(\"printl\")",
-        "// 提示：未定义，相似名字：println",
+        "// 提示：未在全局帧，相似名字：println",
+    ],
+    errors: &[],
+};
+
+static DOC_HAS_GLOBAL: BuiltinDoc = BuiltinDoc {
+    category: "core",
+    signature: "hasGlobal(name) -> bool",
+    summary: "探测某名字是否存在于全局帧（var/global 声明、预定义、import 合并或宿主注入都算存在）。",
+    params: &[("name", "变量名字符串")],
+    returns: "bool：存在返回 true；不存在（或参数不是字符串）返回 false",
+    examples: &[
+        "if hasGlobal(\"debugG\") && debugG { println(\"调试模式\") }",
+        "// 可选全局的守卫写法：先探测再读取，避免读取报错",
     ],
     errors: &[],
 };
@@ -1485,6 +1503,7 @@ pub fn register(vm: &mut VM) {
     vm.register_builtin_doc("defaultVal", bi_default, &DOC_DEFAULT_VAL);
     vm.register_builtin_doc("defaultUndef", bi_default_undef, &DOC_DEFAULT_UNDEF);
     vm.register_builtin_doc("explainUndef", bi_explain_undef, &DOC_EXPLAIN_UNDEF);
+    vm.register_builtin_doc("hasGlobal", bi_has_global, &DOC_HAS_GLOBAL);
     // ---- 通用类型判断（取代零散的 isXxx 谓词）----
     vm.register_builtin_doc("isType", bi_is_type, &DOC_IS_TYPE);
     vm.register_builtin_doc("isTypeCode", bi_is_type_code, &DOC_IS_TYPE_CODE);
@@ -1829,7 +1848,31 @@ fn bi_push(_vm: &mut VM, args: &[Value]) -> Result<Value, Value> {
             a.lock().unwrap().push(args[1].clone());
             Ok(args[0].clone())
         }
-        v => Err(crate::value::error_value(format!("push() 第一个参数必须是数组，得到 {} (可能原因：参数顺序错误；正确顺序 push(arr, value))", v.type_name()))),
+        // byteArray 也支持追加（0.3.1 起）：元素须为 byte 或 0-255 的 int
+        Value::ByteArray(ba) => {
+            let b = as_byte_like(&args[1])?;
+            ba.lock().unwrap().push(b);
+            Ok(args[0].clone())
+        }
+        v => Err(crate::value::error_value(format!("push() 第一个参数必须是数组或 byteArray，得到 {} (可能原因：参数顺序错误；正确顺序 push(arr, value))", v.type_name()))),
+    }
+}
+
+/// as_byte_like 把 byte 或 0-255 的 int 转为 u8（byteArray 元素写入用）。
+///
+/// byte 直接受；int 需在 0-255 范围内；其他类型报富错误。
+fn as_byte_like(v: &Value) -> Result<u8, Value> {
+    match v {
+        Value::Byte(b) => Ok(*b),
+        Value::Int(i) if (0..=255).contains(i) => Ok(*i as u8),
+        Value::Int(i) => Err(crate::value::error_value(format!(
+            "byteArray 元素须为 byte 或 0-255 的 int，得到 {}（超出范围）(可能原因：值不在 0-255；如需存更大数值请用 array)",
+            i,
+        ))),
+        v => Err(crate::value::error_value(format!(
+            "byteArray 元素须为 byte 或 0-255 的 int，得到 {} (可能原因：需要 byte(n) 或 0-255 整数)",
+            v.type_name(),
+        ))),
     }
 }
 
@@ -1843,7 +1886,13 @@ fn bi_pop(_vm: &mut VM, args: &[Value]) -> Result<Value, Value> {
             let mut arr = a.lock().unwrap();
             arr.pop().ok_or_else(|| crate::value::error_value("pop() on empty array"))
         }
-        v => Err(crate::value::error_value(format!("pop() 不支持类型 {}", v.type_name()))),
+        // byteArray 也支持弹出（0.3.1 起，与 push 对称）：返回 byte
+        Value::ByteArray(ba) => {
+            let mut b = ba.lock().unwrap();
+            b.pop().map(Value::Byte)
+                .ok_or_else(|| crate::value::error_value("pop() on empty byteArray"))
+        }
+        v => Err(crate::value::error_value(format!("pop() 不支持类型 {} (可能原因：array/byteArray 之外不支持)", v.type_name()))),
     }
 }
 
@@ -2527,29 +2576,16 @@ fn bi_default_undef(_vm: &mut VM, args: &[Value]) -> Result<Value, Value> {
     }
 }
 
-/// bi_explain_undef 返回某名字"为何为 undefined"的诊断字符串（AI 友好）。
+/// undef_name_diagnosis 生成"名字不存在"错误的诊断信息（AI 友好）。
 ///
-/// 由于本实现读取未定义变量直接返回 undefined（不抛错），脚本难以察觉拼写错误。
-/// 此函数让 AI/用户主动诊断：返回包含名字、是否为预定义全局、相似已声明变量等
-/// 信息的提示。缺省或非字符串参数时给出通用说明。
-fn bi_explain_undef(vm: &mut VM, args: &[Value]) -> Result<Value, Value> {
-    let name = match args.get(0) {
-        Some(Value::Str(s)) => s.as_ref(),
-        _ => return Ok(Value::str("explainUndef 需传入变量名（字符串）。读取未定义变量在 Sflang 中返回 undefined（非错误）。可用 isUndefined(x) 判空，default(x, d) 或 defaultUndef(x, d) 提供默认值。")),
-    };
-    // 检查该名字是否已绑定（全局或内置）
-    let bound = vm.get_global(name).is_some();
-    if bound {
-        return Ok(Value::str_from(format!(
-            "'{}' 当前已绑定（非 undefined）。若仍得到 undefined，请检查是否读到了 map 缺键或函数无返回值的情形。",
-            name,
-        )));
-    }
-    // 预定义全局名单（与 VM::new / sf/main 设置的一致）
-    let predefined = ["piG", "eG", "argsG", "scriptPathG"];
-    let is_predefined = predefined.contains(&name);
+/// 由 VM 的 LoadName/AssignName 严格校验失败时调用，explainUndef 复用。
+/// 参数为全局帧句柄（而非 &VM，避免与解释器循环中的帧借用冲突）。
+/// 内容：相似名字建议（编辑距离）+ 常见原因列举 + 修复指引。
+pub(crate) fn undef_name_diagnosis(
+    globals: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Value>>>,
+    name: &str,
+) -> String {
     // 收集相似名字：取全局中编辑距离最近的前 3 个（简单实现，避免大改依赖）
-    let globals = vm.globals_handle();
     let g = globals.lock().unwrap();
     let mut similar: Vec<(String, usize)> = g.keys()
         .map(|k| (k.clone(), lev(name, k)))
@@ -2557,16 +2593,48 @@ fn bi_explain_undef(vm: &mut VM, args: &[Value]) -> Result<Value, Value> {
         .collect();
     similar.sort_by_key(|(_, d)| *d);
     let hints: Vec<String> = similar.into_iter().take(3).map(|(k, _)| k).collect();
-    let mut msg = format!(
-        "'{}' 未定义（读取返回 undefined）。{}",
-        name,
-        if is_predefined { "它是预定义全局变量，但当前未赋值（如在 REPL 中 argsG/scriptPathG 未设置）。" } else { "可能原因：变量未声明、拼写错误，或为 map 缺键/函数无返回值。" },
-    );
+    let mut msg = String::from("可能原因：1) 拼写错误");
     if !hints.is_empty() {
-        msg.push_str(&format!(" 作用域内相似名字：{}。", hints.join(", ")));
+        msg.push_str(&format!("（相似名字：{}）", hints.join(", ")));
     }
-    msg.push_str(" 可用 isUndefined(x) 判空；default(x, d) / defaultUndef(x, d) 提供默认值。");
-    Ok(Value::str_from(msg))
+    msg.push_str("；2) 使用前未声明（var x / x := v 声明当前块；global x 声明全局帧；内置函数可用 help(分类) 查询）；3) 依赖宿主注入或 import 合并的全局未就绪（可用 hasGlobal(\"name\") 先探测再读取）。");
+    msg
+}
+
+/// bi_explain_undef 返回某名字的诊断字符串（AI 友好）。
+///
+/// 0.3.1 起读取未声明的名字会直接报错（不再返回 undefined），本函数转为
+/// 诊断"已存在但值为 undefined"的名字：常来自 var 未初始化、global 创建、
+/// 函数无返回值、map 缺键等情形。名字不在全局帧时给出与运行期错误一致的
+/// 诊断信息。缺省或非字符串参数时给出通用说明。
+fn bi_explain_undef(vm: &mut VM, args: &[Value]) -> Result<Value, Value> {
+    let name = match args.get(0) {
+        Some(Value::Str(s)) => s.as_ref(),
+        _ => return Ok(Value::str("explainUndef 需传入变量名（字符串）。读取未声明的名字会直接报错；本函数用于诊断已存在但值为 undefined 的名字。可用 hasGlobal(name) 探测名字是否存在，isUndefined(x) 判断值是否为 undefined。")),
+    };
+    // 检查该名字是否已绑定（全局或内置）
+    let bound = vm.get_global(name).is_some();
+    if bound {
+        return Ok(Value::str_from(format!(
+            "'{}' 当前已绑定。值为 undefined 时的常见来源：var x 声明未赋值、global x 创建、函数无 return、map 缺键。可用 isUndefined(x) 判空，default(x, d) / defaultUndef(x, d) 提供默认值。",
+            name,
+        )));
+    }
+    let globals = vm.globals_handle();
+    let detail = undef_name_diagnosis(&globals, name);
+    Ok(Value::str_from(format!("'{}' 未在全局帧。{}", name, detail)))
+}
+
+/// bi_has_global 探测某名字是否存在于全局帧。
+///
+/// 用途：可选全局（宿主按需注入、import 按需合并）的守卫写法——先探测再读取，
+/// 避免读取未声明名字直接报错（0.3.1 严格作用域语义）。
+fn bi_has_global(vm: &mut VM, args: &[Value]) -> Result<Value, Value> {
+    let name = match args.get(0) {
+        Some(Value::Str(s)) => s.as_ref(),
+        _ => return Ok(Value::Bool(false)),
+    };
+    Ok(Value::Bool(vm.get_global(name).is_some()))
 }
 
 // ---- 通用类型判断（取代零散的 isXxx 谓词） ----

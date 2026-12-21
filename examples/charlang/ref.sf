@@ -27,16 +27,17 @@ pln("\n--- 线程间共享引用 ---")
 counter := newRef(0)
 mu := newMutex()
 
-func worker(c, lock) {
+// 注意：参数名不要与内置函数同名（如 lock）——局部名会遮蔽内置函数
+func worker(c, mtxT) {
     for i := 0; i < 100; i++ {
-        lock(lock)
+        lock(mtxT)
         setValueByRef(c, getValueByRef(c) + 1)
-        unlock(lock)
+        unlock(mtxT)
     }
 }
 
 run worker(counter, mu)
 run worker(counter, mu)
 worker(counter, mu)
-sleep(200)
+sleep(2)   // 等 run 任务完成（两个百次循环任务毫秒级即可跑完）
 pln("counter:", getValueByRef(counter), "(应为 300)")

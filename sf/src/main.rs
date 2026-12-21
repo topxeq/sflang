@@ -365,6 +365,10 @@ fn run_repl() -> ExitCode {
     sf.set_output(sflang::ConsoleWriter::stdout());
     // REPL 模式设置空 argsG（帮助文档承诺 argsG 在 REPL 可用；此处无脚本参数）
     sf.set_global("argsG", Value::Array(std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))));
+    // scriptPathG 在 REPL 无脚本路径，预定义为 undefined（名字存在、值为 undefined）。
+    // 0.3.1 严格作用域下名字不存在会读取报错，预定义保证脚本惯用的
+    // "scriptPathG != undefined" 守卫写法在 REPL 依然可用。
+    sf.set_global("scriptPathG", Value::Undefined);
     let stdin = io::stdin();
     let mut buf = String::new();
     let mut multiline = String::new();

@@ -2,11 +2,9 @@
 // Sflang 用 try-catch 或 isUndefined 判断错误
 
 // JSON 解析错误捕获
-result := fromJson(`{"abc": 1, "bad"}`)
-
-// Sflang 的 fromJson 返回 error 或值
-// 用 try-catch 检查
+// Sflang 的 fromJson 解析失败会抛错（不是返回 error 值），用 try-catch 捕获
 try {
+    result := fromJson(`{"abc": 1, "bad"}`)
     pln("result:", result.name)
 } catch (e) {
     pln("错误: %v", e)

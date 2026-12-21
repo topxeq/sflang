@@ -36,16 +36,21 @@ pub enum Opcode {
     Dup = 3,
 
     // ---- 变量读写 ----
-    /// OpLoadName 读取变量（动态查找：env 链 + globals 回退）。
+    /// OpLoadName 读取变量（沿链未命中时查 globals → builtins；
+    /// 都不存在则报富错误——0.3.1 起不再返回 undefined）。
     LoadName = 10,
     /// OpStoreName 声明变量（顶层 var 走 StoreGlobal，函数内走 StoreLocal）。
     StoreName = 11,
-    /// OpAssignName 赋值变量（动态查找，回退到全局）。
+    /// OpAssignName 赋值变量（仅作用于全局帧；名字不存在时报富错误，
+    /// 不再隐式创建全局——0.3.1 起严格化）。
     AssignName = 12,
     /// OpLoadGlobal 读取全局变量。u16 名字索引。
     LoadGlobal = 13,
     /// OpStoreGlobal 写入全局变量。u16 名字索引。
     StoreGlobal = 14,
+    /// OpGlobalDeclare 声明全局变量（`global x`）。u16 名字索引。
+    /// 全局帧已有该名字则无操作（幂等引用），没有则创建（值为 undefined）。
+    GlobalDeclare = 15,
     /// OpLoadLocal 读取当前帧局部变量。u16 槽位索引。
     LoadLocal = 20,
     /// OpStoreLocal 写入当前帧局部变量。u16 槽位索引。
@@ -211,6 +216,7 @@ impl Opcode {
             12 => Some(Opcode::AssignName),
             13 => Some(Opcode::LoadGlobal),
             14 => Some(Opcode::StoreGlobal),
+            15 => Some(Opcode::GlobalDeclare),
             20 => Some(Opcode::LoadLocal),
             21 => Some(Opcode::StoreLocal),
             22 => Some(Opcode::LoadFree),

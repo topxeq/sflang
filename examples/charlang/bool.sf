@@ -8,7 +8,14 @@ plt(b1)
 
 pln("string(!b1):", toStr(!b1))
 pln("!!b1:", !!b1)
-pln("3.8 + !b1:", 3.8 + (!b1))
+// Sflang 不做 bool→数值的隐式转换（算术只接受数值/字符串）：
+// 3.8 + (!b1) 这类表达式会直接报错，需显式转换
+try {
+    var badT = 3.8 + (!b1)
+} catch (eT) {
+    pln("3.8 + !b1 报错(预期):", eT)
+}
+pln("显式转换后 3.8 + int(!b1):", 3.8 + int(!b1))
 
 var b2 = false
 pln("bool():", b2)

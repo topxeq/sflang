@@ -84,7 +84,7 @@ pln("")
 
 // 7. Go 风格 for 循环
 pln("【7. Go 风格 for 循环】")
-pln("  for i < 3:", end="")
+print("  for i < 3: ")
 i := 0
 result := ""
 for i < 3 {
@@ -93,7 +93,7 @@ for i < 3 {
 }
 pln(" ", result)
 
-pln("  for {break}:", end="")
+print("  for {break}: ")
 j := 0
 result2 := ""
 for {

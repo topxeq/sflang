@@ -860,22 +860,34 @@ impl VM {
                     Opcode::LoadName => {
                         let idx = Code::read_u16(&insts, frame.ip + 1) as usize;
                         frame.ip += 3;
-                        let name = &frame.code.names[idx];
-                        // 名字解析：globals → builtins → undefined（宽容策略，对齐 Charlang）。
-                        // 读取未定义变量不再抛错，而是返回 undefined；AI/用户可用
-                        // explainUndef(name) 主动诊断为何得到 undefined。
-                        let resolved: Value = {
+                        let name = frame.code.names[idx].clone();
+                        // 名字解析：globals → builtins → 报错（严格策略，0.3.1 起）。
+                        // 名字在任何作用域（编译期已查）、全局帧、内置函数中都不存在时
+                        // 抛富错误（含相似名字与修复指引），不再返回 undefined。
+                        // 全局帧中"存在但值为 undefined"的名字照常可读（argsG 等
+                        // 预定义可选全局的守卫写法不受影响）。
+                        let resolved: Option<Value> = {
                             let globals = self.globals.lock().unwrap();
-                            if let Some(v) = globals.get(name) {
-                                v.clone()
-                            } else if let Some(b) = Self::lookup_builtin_in(&self.extra_builtins, name) {
-                                Value::Builtin(b)
-                            } else {
-                                // 未定义：返回 undefined（不抛错）
-                                Value::Undefined
-                            }
+                            globals.get(&name).cloned()
                         };
-                        self.stack.push(resolved);
+                        let v = match resolved {
+                            Some(v) => v,
+                            None => match Self::lookup_builtin_in(&self.extra_builtins, &name) {
+                                Some(b) => Value::Builtin(b),
+                                None => {
+                                    let line = frame.code.get_line(frame.ip);
+                                    let gh = self.globals.clone();
+                                    let detail = crate::builtins::undef_name_diagnosis(&gh, &name);
+                                    let msg = format!(
+                                        "变量 '{}' 未定义（名字在任何作用域/全局帧/内置函数中都不存在） (行 {}: {})",
+                                        name, line, detail,
+                                    );
+                                    ev = Some(Event::Throw(error_value(msg)));
+                                    break;
+                                }
+                            },
+                        };
+                        self.stack.push(v);
                     }
                     Opcode::StoreName => {
                         let idx = Code::read_u16(&insts, frame.ip + 1) as usize;
@@ -889,25 +901,63 @@ impl VM {
                         frame.ip += 3;
                         let name = frame.code.names[idx].clone();
                         let v = self.stack.pop().expect("stack underflow");
-                        // 简化：直接写全局（无论是否存在）
-                        self.globals.lock().unwrap().insert(name, v);
+                        // 严格赋值（0.3.1 起）：名字必须已在全局帧（var/global 声明、
+                        // 预定义、import 合并或宿主注入），不存在则报富错误，
+                        // 不再隐式创建全局。
+                        let exists = self.globals.lock().unwrap().contains_key(&name);
+                        if exists {
+                            self.globals.lock().unwrap().insert(name, v);
+                        } else {
+                            let line = frame.code.get_line(frame.ip);
+                            let gh = self.globals.clone();
+                            let detail = crate::builtins::undef_name_diagnosis(&gh, &name);
+                            let msg = format!(
+                                "赋值目标 '{}' 未声明：不能对未声明的变量赋值 (行 {}: {})",
+                                name, line, detail,
+                            );
+                            ev = Some(Event::Throw(error_value(msg)));
+                            break;
+                        }
+                    }
+                    Opcode::GlobalDeclare => {
+                        let idx = Code::read_u16(&insts, frame.ip + 1) as usize;
+                        frame.ip += 3;
+                        let name = frame.code.names[idx].clone();
+                        // `global x`：幂等声明。已有（含值为 undefined）仅引用；
+                        // 没有则创建，值为 undefined。
+                        self.globals.lock().unwrap()
+                            .entry(name)
+                            .or_insert(Value::Undefined);
                     }
                     Opcode::LoadGlobal => {
                         let idx = Code::read_u16(&insts, frame.ip + 1) as usize;
                         frame.ip += 3;
-                        let name = &frame.code.names[idx];
-                        // 同 LoadName：未定义的全局返回 undefined（宽容策略）。
-                        let resolved: Value = {
+                        let name = frame.code.names[idx].clone();
+                        // 与 LoadName 同语义（严格）：globals → builtins → 报错。
+                        // 当前编译器已不再发射此 opcode（读取统一走 LoadName），
+                        // 此处对齐严格语义，避免遗留暗道。
+                        let resolved: Option<Value> = {
                             let globals = self.globals.lock().unwrap();
-                            if let Some(v) = globals.get(name) {
-                                v.clone()
-                            } else if let Some(b) = Self::lookup_builtin_in(&self.extra_builtins, name) {
-                                Value::Builtin(b)
-                            } else {
-                                Value::Undefined
-                            }
+                            globals.get(&name).cloned()
                         };
-                        self.stack.push(resolved);
+                        let v = match resolved {
+                            Some(v) => v,
+                            None => match Self::lookup_builtin_in(&self.extra_builtins, &name) {
+                                Some(b) => Value::Builtin(b),
+                                None => {
+                                    let line = frame.code.get_line(frame.ip);
+                                    let gh = self.globals.clone();
+                                    let detail = crate::builtins::undef_name_diagnosis(&gh, &name);
+                                    let msg = format!(
+                                        "变量 '{}' 未定义（名字在任何作用域/全局帧/内置函数中都不存在） (行 {}: {})",
+                                        name, line, detail,
+                                    );
+                                    ev = Some(Event::Throw(error_value(msg)));
+                                    break;
+                                }
+                            },
+                        };
+                        self.stack.push(v);
                     }
                     Opcode::StoreGlobal => {
                         let idx = Code::read_u16(&insts, frame.ip + 1) as usize;

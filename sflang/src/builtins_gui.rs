@@ -294,6 +294,90 @@ fn bi_gui_close(_vm: &mut VM, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::Undefined)
 }
 
+/// apply_exe_window_icon 把本 exe 内嵌的图标资源设为窗口标题栏/大图标。
+///
+/// 背景：tao 注册的窗口类默认不带图标——任务栏能从 exe 文件本身取到图标
+/// （shell 走自己的解析路径），但窗口左上角（标题栏）仍是系统通用款。
+/// 必须用 WM_SETICON 显式设置：
+///   小图标（ICON_SMALL）= CreateIconFromResourceEx 从 RT_ICON ID=1（16px 条目）创建；
+///   大图标（ICON_BIG）  = LoadIconW 加载 RT_GROUP_ICON ID=1（32px 经典路径）。
+/// 实测注记：LoadImageW 在本机系统（Win11 27xxx）对嵌入图标返回 1813，不可依赖；
+/// 上述两条路径均已运行验证。CreateIconFromResourceEx 返回的 HICON 需自行持有，
+/// 此处生命周期与窗口一致，用 static 延长避免提前析构（进程退出统一回收）。
+fn apply_exe_window_icon(window: &tao::window::Window) {
+    use std::os::raw::c_int;
+    use std::os::raw::c_void;
+    // hwnd() 在平台扩展 trait 上（非 Window 固有方法）
+    use tao::platform::windows::WindowExtWindows;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadIconW(hinst: *mut c_void, name: *const u16) -> *mut c_void;
+        fn FindResourceW(hmod: *mut c_void, name: *const u16, type_: *const u16) -> *mut c_void;
+        fn LoadResource(hmod: *mut c_void, res: *mut c_void) -> *mut c_void;
+        fn LockResource(res: *mut c_void) -> *mut c_void;
+        fn SizeofResource(hmod: *mut c_void, res: *mut c_void) -> u32;
+        fn CreateIconFromResourceEx(
+            bits: *mut u8,
+            dw_size: u32,
+            icon: c_int,
+            ver: u32,
+            cx: c_int,
+            cy: c_int,
+            flags: u32,
+        ) -> *mut c_void;
+        fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn GetSystemMetrics(index: c_int) -> c_int;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+
+    const RT_ICON: u32 = 3;
+    const LR_DEFAULTCOLOR: u32 = 0;
+    const WM_SETICON: u32 = 0x0080;
+    const SM_CXSMICON: c_int = 49;
+    const SM_CYSICON: c_int = 50;
+
+    // load_rt_icon 从本模块 RT_ICON ID=id 的条目创建指定尺寸的 HICON。
+    unsafe fn load_rt_icon(hmod: *mut c_void, id: usize, cx: c_int, cy: c_int) -> *mut c_void {
+        let res = FindResourceW(hmod, id as *const u16, RT_ICON as *const u16);
+        if res.is_null() {
+            return std::ptr::null_mut();
+        }
+        let size = SizeofResource(hmod, res);
+        let bits = LockResource(LoadResource(hmod, res));
+        if bits.is_null() {
+            return std::ptr::null_mut();
+        }
+        CreateIconFromResourceEx(bits as *mut u8, size, 1, 0x00030000, cx, cy, LR_DEFAULTCOLOR)
+    }
+
+    unsafe {
+        let hmod = GetModuleHandleW(std::ptr::null());
+        if hmod.is_null() {
+            return;
+        }
+        let one = 1usize as *const u16;
+        let big = LoadIconW(hmod, one);
+        let small = load_rt_icon(
+            hmod,
+            1,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSICON),
+        );
+        // 注：两个 HICON 故意不 DestroyIcon——与窗口同生命周期，进程退出统一回收
+        let hwnd = window.hwnd() as *mut c_void;
+        if !big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, 1 /* ICON_BIG */, big as isize);
+        }
+        if !small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, 0 /* ICON_SMALL */, small as isize);
+        }
+    }
+}
+
 /// bi_gui_show 显示窗口，进入事件循环（阻塞）。
 fn bi_gui_show(vm: &mut VM, args: &[Value]) -> Result<Value, Value> {
     use tao::{
@@ -342,6 +426,10 @@ fn bi_gui_show(vm: &mut VM, args: &[Value]) -> Result<Value, Value> {
         .with_inner_size(tao::dpi::LogicalSize::new(width, height))
         .build(&event_loop)
         .map_err(|e| crate::value::error_value(format!("guiShow() 创建窗口失败: {}", e)))?;
+
+    // 标题栏/大图标：从 exe 内嵌图标资源显式设置（tao 窗口类默认不带图标，
+    // 任务栏虽能从 exe 文件取到，但窗口左上角仍是通用款）
+    apply_exe_window_icon(&window);
 
     // 构建 WebView
     let mut builder = WebViewBuilder::new();

@@ -723,8 +723,10 @@ mod tests {
     /// test_spawn_task_writes_global 任务执行并写入共享全局环境。
     #[test]
     fn test_spawn_task_writes_global() {
-        // 任务体给全局赋值（任务 VM 与本测试共享同一 globals 句柄）
-        let f = compile_fn("func work() { resultG = 42; return 42 }", "work");
+        // 任务体给全局赋值（任务 VM 与本测试共享同一 globals 句柄）。
+        // 0.3.1 作用域语义：函数内对全局帧变量赋值前需 `global` 声明
+        // （= 不再隐式创建全局）。
+        let f = compile_fn("func work() { global resultG; resultG = 42; return 42 }", "work");
         let globals: Arc<Mutex<std::collections::HashMap<String, Value>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
         spawn_task(f, vec![], globals.clone(), new_out()).expect("spawn");

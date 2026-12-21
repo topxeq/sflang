@@ -23,7 +23,8 @@ counter := {
     reset: func(self) { self.count = 0 }
 }
 
-counter.add(counter, 5)  // 这里用 .add(5) 更好（自动注入 self）
-// 正确用法：obj.method(args) 自动注入 obj
+// obj.method(args) 自动注入 obj 为 self，不要再手动传：
+// counter.add(counter, 5) 会把 counter 当作 n 传进去（int + object 报错）
+counter.add(5)
 counter.add(10)
-pln("count:", counter.get())
+pln("count:", counter.count)   // counter 没有定义 get 方法，直接读成员

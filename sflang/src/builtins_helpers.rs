@@ -58,19 +58,23 @@ pub fn as_str<'a>(args: &'a [Value], idx: usize, fn_name: &str) -> Result<&'a st
     }
 }
 
-/// as_int 取第 idx 个参数为 i64（Int 直接返回，Float 截断）。
+/// as_int 取第 idx 个参数为 i64（Int 直接返回，Float 截断，Byte 自动提升）。
+///
+/// byte 是 0-255 的整数类型（byte→int 无损），期望 int 的内置函数一律
+/// 接受 byte——AI/脚本无需手动 int() 转换（0.3.1 起）。
 pub fn as_int(args: &[Value], idx: usize, fn_name: &str) -> Result<i64, Value> {
     require_arg(args, idx, fn_name)?;
     let v = &args[idx];
     match v {
         Value::Int(i) => Ok(*i),
         Value::Float(f) => Ok(*f as i64),
+        Value::Byte(b) => Ok(*b as i64),
         _ => Err(err_type(
             fn_name,
             idx,
             "int",
             v.type_code(),
-            "需为整数（浮点会被截断）",
+            "需为整数（浮点会被截断；byte 自动提升为 int）",
         )),
     }
 }

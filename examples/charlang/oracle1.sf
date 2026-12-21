@@ -22,12 +22,13 @@ pln("Oracle 连接成功")
 
 // 2. 建表（先删除已存在的）
 dbExec(db, "BEGIN EXECUTE IMMEDIATE 'DROP TABLE sflang_demo'; EXCEPTION WHEN OTHERS THEN NULL; END;")
-dbExec(db, "CREATE TABLE sflang_demo (
+dbExec(db, """
+CREATE TABLE sflang_demo (
     id NUMBER PRIMARY KEY,
     name VARCHAR2(100) NOT NULL,
     age NUMBER,
     score BINARY_DOUBLE
-)")
+)""")
 pln("表 sflang_demo 已创建")
 
 // 3. 插入记录（参数绑定）
